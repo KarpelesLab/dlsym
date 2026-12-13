@@ -320,22 +320,26 @@ macro_rules! __dlsym_gen {
     (load {$lib:expr, $syms:ident, $i:ident} $abi:literal [$o:ident] [$link:literal]
         [$($a:tt)*] [$vis:vis] [$($args:tt)*] [$($ret:tt)*] [$($sty:tt)*]
         $safety:ident $kind:ident $n:ident) => {
-        $crate::__dlsym_load_stmt!{{$syms $i ($crate::__private::resolve(
-            $lib,
-            const { $crate::__private::link_name(::core::concat!($link, "\0")) },
-            $crate::__dlsym_optional!($o),
-            $crate::__dlsym_is_fn!($kind),
-        )?)} [] $($a)*}
+        $crate::__dlsym_load_stmt!{{$syms $i (
+            // SAFETY: the caller of load guarantees the provider's lifetime.
+            unsafe { $crate::__private::resolve(
+                $lib,
+                const { $crate::__private::link_name(::core::concat!($link, "\0")) },
+                $crate::__dlsym_optional!($o),
+                $crate::__dlsym_is_fn!($kind),
+            ) }?)} [] $($a)*}
     };
     (load {$lib:expr, $syms:ident, $i:ident} $abi:literal [$o:ident] []
         [$($a:tt)*] [$vis:vis] [$($args:tt)*] [$($ret:tt)*] [$($sty:tt)*]
         $safety:ident $kind:ident $n:ident) => {
-        $crate::__dlsym_load_stmt!{{$syms $i ($crate::__private::resolve(
-            $lib,
-            const { $crate::__private::link_name(::core::concat!(::core::stringify!($n), "\0")) },
-            $crate::__dlsym_optional!($o),
-            $crate::__dlsym_is_fn!($kind),
-        )?)} [] $($a)*}
+        $crate::__dlsym_load_stmt!{{$syms $i (
+            // SAFETY: the caller of load guarantees the provider's lifetime.
+            unsafe { $crate::__private::resolve(
+                $lib,
+                const { $crate::__private::link_name(::core::concat!(::core::stringify!($n), "\0")) },
+                $crate::__dlsym_optional!($o),
+                $crate::__dlsym_is_fn!($kind),
+            ) }?)} [] $($a)*}
     };
 
     // ---- method: the accessor. ---------------------------------------------

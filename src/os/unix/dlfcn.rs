@@ -35,6 +35,13 @@ unsafe extern "C" {
         version: *const c_char,
     ) -> *mut c_void;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) fn dladdr1(
+        addr: *const c_void,
+        info: *mut DlInfo,
+        extra: *mut *mut c_void,
+        flags: c_int,
+    ) -> c_int;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(super) fn dlinfo(handle: *mut c_void, request: c_int, info: *mut c_void) -> c_int;
 }
 
@@ -74,6 +81,9 @@ pub(super) const RTLD_GLOBAL: c_int = FLAGS.3;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(super) const RTLD_DI_LINKMAP: c_int = 2;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(super) const RTLD_DL_LINKMAP: c_int = 2;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(super) const RTLD_DEEPBIND: c_int = if RTLD_GLOBAL == 4 { 16 } else { 8 };

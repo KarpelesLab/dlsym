@@ -25,6 +25,11 @@ pub enum Error {
         /// The requested symbol name.
         name: CString,
     },
+    /// A global lookup succeeded but the provider could not be retained.
+    Provider {
+        /// The loader's description of the failure.
+        message: String,
+    },
     /// The library could not be closed.
     Close {
         /// The loader's description of the failure.
@@ -54,6 +59,9 @@ impl fmt::Display for Error {
             }
             Error::NullSymbol { name } => {
                 write!(f, "symbol {name:?} resolved to a null address")
+            }
+            Error::Provider { message } => {
+                write!(f, "failed to retain global symbol provider: {message}")
             }
             Error::Close { message } => write!(f, "failed to close library: {message}"),
             Error::Wrap { message } => {

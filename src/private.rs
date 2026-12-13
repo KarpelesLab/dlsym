@@ -17,11 +17,21 @@ unsafe impl<const N: usize> Sync for Symbols<N> {}
 
 /// Resolves `name`, returning null for missing `optional` symbols.
 /// `function` tells a function from a data symbol.
-pub fn resolve(lib: &Library, name: &CStr, optional: bool, function: bool) -> Result<*mut c_void> {
-    match imp::lookup(lib.handle(), name, function) {
+///
+/// # Safety
+///
+/// The provider must remain loaded through lookup, as for [`Library::get`].
+pub unsafe fn resolve(
+    lib: &Library,
+    name: &CStr,
+    optional: bool,
+    function: bool,
+) -> Result<*mut c_void> {
+    // SAFETY: the caller keeps the provider alive through lookup.
+    match unsafe { imp::lookup(lib.handle(), name, function) } {
         Lookup::Found(addr) if !addr.is_null() => Ok(addr),
-        #[cfg(target_os = "fullrust")]
-        Lookup::WrapFailed(message) => Err(Error::Wrap { message }),
+        #[cfg(any(target_os = "fullrust", all(target_os = "linux", target_env = "gnu")))]
+        Lookup::Failed(err) => Err(err),
         _ if optional => Ok(std::ptr::null_mut()),
         Lookup::Found(_) => Err(Error::NullSymbol { name: name.into() }),
         Lookup::NotFound(message) => Err(Error::SymbolNotFound {

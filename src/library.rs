@@ -90,7 +90,12 @@ impl Library {
     /// On Unix this is `dlopen(NULL, ..)`, which looks symbols up in the main
     /// program and every library loaded with global visibility (including
     /// libc). On Windows it is the executable module, which only exposes
-    /// symbols the executable itself exports.
+    /// symbols the executable itself exports. On fullrust the handle searches
+    /// the foreign loader's global scope.
+    ///
+    /// This handle is a search scope. Prefer opening the provider directly
+    /// for symbols in unloadable libraries. See [`get`](Self::get) for the
+    /// lifetime requirements, which also apply to shared and leaked handles.
     pub fn this() -> Result<Self> {
         imp::this().map(Self::from_handle)
     }
@@ -113,8 +118,16 @@ impl Library {
     /// `T` must match the symbol's actual type: the right signature and
     /// calling convention for functions, the right pointee for data. A
     /// mismatch is undefined behaviour once the symbol is used.
+    ///
+    /// For [`Library::this`], keep the provider loaded throughout lookup.
+    /// On glibc Linux, the handle then retains the shared object containing
+    /// the resolved address until the handle closes. For addresses outside
+    /// a loaded image (such as thread-local data), and on other platforms,
+    /// keep the provider loaded for every use of the symbol. Thread-local
+    /// addresses may only be used on the thread that resolved them.
     pub unsafe fn get<T: SymbolType>(&self, name: impl SymbolName) -> Result<Symbol<'_, T>> {
-        self.resolve(name).map(Symbol::new)
+        // SAFETY: forwarded to the caller.
+        unsafe { self.resolve(name) }.map(Symbol::new)
     }
 
     /// Looks up a symbol, keeping the library alive through the [`Arc`]
@@ -128,13 +141,14 @@ impl Library {
         self: &Arc<Self>,
         name: impl SymbolName,
     ) -> Result<ArcSymbol<T>> {
-        self.resolve(name)
-            .map(|inner| ArcSymbol::new(inner, Arc::clone(self)))
+        // SAFETY: forwarded to the caller.
+        unsafe { self.resolve(name) }.map(|inner| ArcSymbol::new(inner, Arc::clone(self)))
     }
 
-    fn resolve<T: SymbolType>(&self, name: impl SymbolName) -> Result<T> {
+    unsafe fn resolve<T: SymbolType>(&self, name: impl SymbolName) -> Result<T> {
         let name = name.to_symbol_name()?;
-        let lookup = imp::lookup(&self.handle, &name, T::IS_FN);
+        // SAFETY: the caller keeps the provider loaded through lookup.
+        let lookup = unsafe { imp::lookup(&self.handle, &name, T::IS_FN) };
         convert(name, lookup)
     }
 
@@ -233,8 +247,8 @@ pub(crate) fn convert<T: SymbolType>(name: Cow<'_, CStr>, lookup: Lookup) -> Res
         Lookup::Found(addr) => unsafe { T::from_address(addr) }.ok_or_else(|| Error::NullSymbol {
             name: name.into_owned(),
         }),
-        #[cfg(target_os = "fullrust")]
-        Lookup::WrapFailed(message) => Err(Error::Wrap { message }),
+        #[cfg(any(target_os = "fullrust", all(target_os = "linux", target_env = "gnu")))]
+        Lookup::Failed(err) => Err(err),
         Lookup::NotFound(message) => Err(Error::SymbolNotFound {
             name: name.into_owned(),
             message,

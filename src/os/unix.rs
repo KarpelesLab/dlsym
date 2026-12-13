@@ -134,18 +134,22 @@ impl LibraryExt for Library {
         take_error();
         // SAFETY: the handle is live and both names are valid C strings.
         let addr =
-            unsafe { dlfcn::dlvsym(self.handle().0.as_ptr(), name.as_ptr(), version.as_ptr()) };
-        let lookup = match (addr.is_null(), take_error()) {
-            (true, Some(message)) => Lookup::NotFound(message),
-            _ => Lookup::Found(addr),
-        };
+            unsafe { dlfcn::dlvsym(self.handle().raw.as_ptr(), name.as_ptr(), version.as_ptr()) };
+        // SAFETY: the caller guarantees the provider is live through lookup.
+        let lookup = unsafe { finish_lookup(self.handle(), addr) };
         crate::library::convert(name, lookup).map(crate::Symbol::new)
     }
 }
 
 /// An owned `dlopen` handle.
 #[derive(Debug)]
-pub(crate) struct Handle(NonNull<c_void>);
+pub(crate) struct Handle {
+    raw: NonNull<c_void>,
+    // Only dlopen(NULL) can use the global search scope. Keep one reference
+    // per provider for that handle, including for borrowed data symbols.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    providers: Option<Box<std::sync::Mutex<Vec<NonNull<c_void>>>>>,
+}
 
 // SAFETY: `dlopen` handles are process-global and the dl* functions are
 // thread-safe on every supported Unix.
@@ -173,7 +177,11 @@ unsafe fn raw_open(path: Option<&CStr>, flags: c_int) -> Option<Handle> {
     let ptr = path.map_or(std::ptr::null(), CStr::as_ptr);
     // SAFETY: `ptr` is null or a valid C string; running the library's
     // initialisers is the caller's responsibility.
-    NonNull::new(unsafe { dlfcn::dlopen(ptr, flags) }).map(Handle)
+    NonNull::new(unsafe { dlfcn::dlopen(ptr, flags) }).map(|raw| Handle {
+        raw,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        providers: path.is_none().then(Box::default),
+    })
 }
 
 pub(crate) unsafe fn open(path: &OsStr, flags: c_int) -> Result<Handle> {
@@ -195,24 +203,104 @@ pub(crate) fn this() -> Result<Handle> {
     })
 }
 
-pub(crate) fn lookup(handle: &Handle, name: &CStr, _function: bool) -> Lookup {
+/// The caller must keep the global provider loaded throughout lookup.
+pub(crate) unsafe fn lookup(handle: &Handle, name: &CStr, _function: bool) -> Lookup {
     // `dlsym` may legitimately return null, so the only reliable failure
     // signal is `dlerror`. Clear any stale message first.
     take_error();
     // SAFETY: the handle is live and `name` is a valid C string.
-    let addr = unsafe { dlfcn::dlsym(handle.0.as_ptr(), name.as_ptr()) };
+    let addr = unsafe { dlfcn::dlsym(handle.raw.as_ptr(), name.as_ptr()) };
+    // SAFETY: the provider is live through lookup by the caller's contract.
+    unsafe { finish_lookup(handle, addr) }
+}
+
+unsafe fn finish_lookup(_handle: &Handle, addr: *mut c_void) -> Lookup {
     if addr.is_null()
         && let Some(message) = take_error()
     {
         return Lookup::NotFound(message);
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(providers) = &_handle.providers
+        && !addr.is_null()
+        // SAFETY: the provider is live through lookup.
+        && let Err(err) = unsafe { retain_provider(providers, addr) }
+    {
+        return Lookup::Failed(err);
+    }
     Lookup::Found(addr)
 }
 
+// The public prefix of glibc's struct link_map.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[repr(C)]
+struct LinkMap {
+    l_addr: usize,
+    l_name: *const std::ffi::c_char,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn retain_provider(
+    providers: &std::sync::Mutex<Vec<NonNull<c_void>>>,
+    addr: *mut c_void,
+) -> Result<()> {
+    let mut info = std::mem::MaybeUninit::uninit();
+    let mut map = std::ptr::null_mut();
+    // SAFETY: both outputs are writable. The caller keeps the defining
+    // object loaded until we acquire a reference of our own.
+    let found =
+        unsafe { dlfcn::dladdr1(addr, info.as_mut_ptr(), &mut map, dlfcn::RTLD_DL_LINKMAP) };
+    if found == 0 || map.is_null() {
+        // No mapped object, e.g. a thread-local variable. The caller
+        // remains responsible for these lifetimes (see Library::get).
+        return Ok(());
+    }
+    // SAFETY: RTLD_DL_LINKMAP returned a live link map with a C string name.
+    let name = unsafe { (*map.cast::<LinkMap>()).l_name };
+    // SAFETY: the provider is still live.
+    if unsafe { CStr::from_ptr(name) }.is_empty() {
+        return Ok(()); // The main program never unloads.
+    }
+    // Never take the mutex across a loader call. NOLOAD acquires a
+    // reference without loading a different object from disk.
+    let flags = dlfcn::RTLD_NOLOAD | dlfcn::RTLD_LAZY;
+    // SAFETY: name is still owned by the provider.
+    let raw =
+        NonNull::new(unsafe { dlfcn::dlopen(name, flags) }).ok_or_else(|| Error::Provider {
+            message: take_error().unwrap_or_else(|| "RTLD_NOLOAD failed".into()),
+        })?;
+    if link_map(raw) != Some(map.cast()) {
+        close_raw(raw)?;
+        return Err(Error::Provider {
+            message: "provider identity changed".into(),
+        });
+    }
+    let mut refs = providers.lock().unwrap_or_else(|err| err.into_inner());
+    if refs.contains(&raw) {
+        drop(refs);
+        return close_raw(raw);
+    }
+    refs.push(raw);
+    Ok(())
+}
+
 pub(crate) fn close(handle: Handle) -> Result<()> {
-    // SAFETY: the handle is live and ownership is consumed here, so it is
-    // closed exactly once.
-    if unsafe { dlfcn::dlclose(handle.0.as_ptr()) } == 0 {
+    let result = close_raw(handle.raw);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(providers) = handle.providers {
+        // Release every reference even if a previous close failed.
+        return providers
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner())
+            .into_iter()
+            .fold(result, |result, raw| result.and(close_raw(raw)));
+    }
+    result
+}
+
+fn close_raw(raw: NonNull<c_void>) -> Result<()> {
+    // SAFETY: the caller passes one live, owned loader reference.
+    if unsafe { dlfcn::dlclose(raw.as_ptr()) } == 0 {
         Ok(())
     } else {
         Err(Error::Close {
@@ -249,27 +337,21 @@ pub(crate) fn address_info(addr: *const c_void) -> Option<crate::AddressInfo> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
-    // The public prefix of glibc's `struct link_map`.
-    #[repr(C)]
-    struct LinkMap {
-        l_addr: usize,
-        l_name: *const std::ffi::c_char,
-    }
+fn link_map(raw: NonNull<c_void>) -> Option<*const LinkMap> {
     let mut map: *const LinkMap = std::ptr::null();
     // SAFETY: the handle is live and `RTLD_DI_LINKMAP` writes a
     // `struct link_map *` into `map`.
-    let rc = unsafe {
-        dlfcn::dlinfo(
-            handle.0.as_ptr(),
-            dlfcn::RTLD_DI_LINKMAP,
-            (&raw mut map).cast(),
-        )
-    };
+    let rc = unsafe { dlfcn::dlinfo(raw.as_ptr(), dlfcn::RTLD_DI_LINKMAP, (&raw mut map).cast()) };
     if rc != 0 || map.is_null() {
         take_error();
         return None;
     }
+    Some(map)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
+    let map = link_map(handle.raw)?;
     // SAFETY: glibc keeps the link map alive while the library is loaded.
     let name = unsafe { (*map).l_name };
     // SAFETY: `l_name` is a valid C string.
@@ -306,7 +388,7 @@ pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
                 continue;
             }
             dlfcn::dlclose(h);
-            if h == handle.0.as_ptr() {
+            if h == handle.raw.as_ptr() {
                 return Some(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()).into());
             }
         }
@@ -314,7 +396,7 @@ pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
         let main = dlfcn::dlopen(std::ptr::null(), dlfcn::RTLD_NOLOAD | dlfcn::RTLD_LAZY);
         if !main.is_null() {
             dlfcn::dlclose(main);
-            if main == handle.0.as_ptr() {
+            if main == handle.raw.as_ptr() {
                 return std::env::current_exe().ok();
             }
         }

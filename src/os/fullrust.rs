@@ -164,7 +164,7 @@ pub(crate) fn this() -> Result<Handle> {
         .map_err(|e| open_error(OsStr::new(""), e.to_string()))
 }
 
-pub(crate) fn lookup(handle: &Handle, name: &CStr, function: bool) -> Lookup {
+pub(crate) unsafe fn lookup(handle: &Handle, name: &CStr, function: bool) -> Lookup {
     let foreign = match Foreign::get() {
         Ok(foreign) => foreign,
         Err(message) => return Lookup::NotFound(message.to_owned()),
@@ -184,7 +184,9 @@ pub(crate) fn lookup(handle: &Handle, name: &CStr, function: bool) -> Lookup {
         // Only non-null functions need a thread-pointer trampoline.
         return match foreign.ctx.foreign_raw(target) {
             Ok(thunk) => Lookup::Found(thunk.as_ptr()),
-            Err(e) => Lookup::WrapFailed(e.to_string()),
+            Err(e) => Lookup::Failed(Error::Wrap {
+                message: e.to_string(),
+            }),
         };
     }
     Lookup::Found(addr)
