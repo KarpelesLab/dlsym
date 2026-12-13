@@ -149,6 +149,9 @@ pub(super) fn generate(builder: &Builder) -> Result<Generated, parse::Error> {
     }
     for (_, opts) in &mut units {
         opts.struct_name.clone_from(&name);
+        for profile in &builder.profiles {
+            profile.apply(opts);
+        }
     }
     if units.len() == 1 {
         let (parsed, opts) = units.pop().unwrap();

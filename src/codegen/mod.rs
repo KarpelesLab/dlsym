@@ -55,6 +55,7 @@ mod clang;
 pub mod emit;
 pub mod ir;
 pub mod parse;
+pub mod profile;
 mod targets;
 
 pub use targets::Target;
@@ -70,6 +71,7 @@ pub struct Builder {
     emit: emit::Options,
     probe: Option<bool>,
     targets: Vec<Target>,
+    profiles: Vec<profile::Profile>,
 }
 
 impl Default for Builder {
@@ -81,6 +83,7 @@ impl Default for Builder {
                 ..Default::default()
             },
             probe: None,
+            profiles: Vec::new(),
             targets: Vec::new(),
         }
     }
@@ -125,6 +128,7 @@ impl Builder {
             emit,
             targets,
             probe: None,
+            profiles: Vec::new(),
         }
     }
 
