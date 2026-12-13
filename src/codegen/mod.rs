@@ -7,13 +7,23 @@
 //! // build.rs
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
-//! dlsym::codegen::Builder::new()
+//! let target = std::env::var("TARGET")?;
+//! let generated = dlsym::codegen::Builder::new()
 //!     .header("/usr/include/zlib.h")
 //!     .struct_name("Zlib")
 //!     .library_name("libz.so.1")
-//!     .generate()?
-//!     .write_to(out.join("zlib.rs"))?;
+//!     .probe(target == std::env::var("HOST")?)
+//!     .target(target)
+//!     .generate()?;
+//! generated.write_to(out.join("zlib.rs"))?;
 //! println!("cargo::rerun-if-changed=build.rs");
+//! for header in &generated.headers {
+//!     println!("cargo::rerun-if-changed={}", header.display());
+//! }
+//! for warning in &generated.warnings {
+//!     println!("cargo::warning={warning}");
+//! }
+//! println!("cargo::rerun-if-env-changed=LIBCLANG_PATH");
 //! # Ok(()) }
 //! ```
 //!
@@ -24,6 +34,11 @@
 //!     include!(concat!(env!("OUT_DIR"), "/zlib.rs"));
 //! }
 //! ```
+//!
+//! Cross-builds need the target's headers. Set the input header path
+//! accordingly and supply a sysroot through [`Builder::clang_arg`] if needed.
+//! Probing loads a library into the build process, so only enable it for a
+//! trusted library with exports matching the target.
 //!
 //! The pipeline has three stages:
 //!
@@ -50,7 +65,7 @@ pub mod parse;
 pub struct Builder {
     parse: parse::Options,
     emit: emit::Options,
-    probe: bool,
+    probe: Option<bool>,
 }
 
 impl Default for Builder {
@@ -58,11 +73,10 @@ impl Default for Builder {
         Self {
             parse: parse::Options::default(),
             emit: emit::Options {
-                struct_name: "Bindings".into(),
                 no_module_attributes: true,
                 ..Default::default()
             },
-            probe: true,
+            probe: None,
         }
     }
 }
@@ -73,7 +87,9 @@ impl Default for Builder {
 pub struct Generated {
     /// The Rust source.
     pub code: String,
-    /// Non-fatal problems (skipped items, clang warnings).
+    /// Input and transitive include paths for build script change tracking.
+    pub headers: Vec<PathBuf>,
+    /// Non-fatal problems from parsing, probing and generation.
     pub warnings: Vec<String>,
 }
 
@@ -92,9 +108,11 @@ impl Builder {
     }
 
     /// Whether to [`probe`] the library named by
-    /// [`library_name`](Builder::library_name) (default: yes).
+    /// [`library_name`](Builder::library_name). Probing defaults to enabled
+    /// for native generation and disabled when a target is explicitly
+    /// selected. A probe runs initializers in the build process.
     pub fn probe(mut self, probe: bool) -> Self {
-        self.probe = probe;
+        self.probe = Some(probe);
         self
     }
 
@@ -135,6 +153,9 @@ impl Builder {
     }
 
     /// Generates for this Rust target triple instead of the host.
+    /// The generated code checks recognized target properties at compile
+    /// time. This also disables host probing unless explicitly enabled
+    /// with [`probe(true)`](Self::probe).
     pub fn target(mut self, triple: impl Into<String>) -> Self {
         self.parse.target = Some(triple.into());
         self
@@ -231,28 +252,39 @@ impl Builder {
 
     /// Parses the headers and generates the bindings.
     pub fn generate(&self) -> Result<Generated, parse::Error> {
-        let mut parsed = parse::parse(&self.parse)?;
-        let mut emit = self.emit.clone();
-        if self.probe {
-            let (_, missing, warnings) = probe(&parsed.header, &emit.library_names);
-            parsed.warnings.extend(warnings);
+        Ok(parse::parse(&self.parse)?.generate(self.emit.clone(), self.probe))
+    }
+}
+
+impl parse::Parsed {
+    /// Generates bindings from already parsed headers. Pass `None` for the
+    /// default [probing policy](Builder::probe), or `Some(true)` or
+    /// `Some(false)` to override it.
+    pub fn generate(mut self, mut emit: emit::Options, probe_library: Option<bool>) -> Generated {
+        if probe_library.unwrap_or(!self.explicit_target && emit.target.is_none()) {
+            let (_, missing, warnings) = probe(&self.header, &emit.library_names);
+            self.warnings.extend(warnings);
             emit.optional.extend(missing);
         }
         emit.comment.push(format!(
             "Generator: dlsym {} ({})",
             env!("CARGO_PKG_VERSION"),
-            parsed.clang_version
+            self.clang_version
         ));
         emit.comment.push(format!(
             "Target: {} (struct layouts are checked at compile time)",
-            parsed.target.as_deref().unwrap_or("host")
+            self.target.as_deref().unwrap_or("host")
         ));
-        let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit);
-        parsed.warnings.extend(warnings);
-        Ok(Generated {
+        if self.explicit_target {
+            emit.target = self.target;
+        }
+        let (code, warnings) = emit::emit_with_warnings(&self.header, &emit);
+        self.warnings.extend(warnings);
+        Generated {
             code,
-            warnings: parsed.warnings,
-        })
+            headers: self.headers,
+            warnings: self.warnings,
+        }
     }
 }
 
@@ -302,7 +334,7 @@ mod tests {
     #[test]
     fn default_builder_is_ready_for_include() {
         for builder in [Builder::new(), Builder::default()] {
-            assert!(builder.probe);
+            assert_eq!(builder.probe, None);
             let output = emit::emit(&ir::Header::default(), &builder.emit);
             assert!(output.contains("pub struct Bindings {"));
             assert!(!output.contains("#!["));

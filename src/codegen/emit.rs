@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 mod owned;
+mod target;
 mod wrap;
 
 pub use wrap::{Ret, Wrap};
@@ -14,11 +15,14 @@ use super::ir::{
 };
 
 /// Options controlling code generation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
     /// Name of the generated bindings struct.
     pub struct_name: String,
+    /// Target triple for compile-time checks of recognized properties.
+    /// [`super::Builder`] sets this when a target was selected explicitly.
+    pub target: Option<String>,
     /// Library file names to try, in order, in the generated `open_default`
     /// (e.g. `libz.so.1`, `libz.1.dylib`, `zlib1.dll`). When empty, no
     /// `open_default` is generated.
@@ -49,13 +53,33 @@ pub struct Options {
     pub wraps: Vec<Wrap>,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            struct_name: "Bindings".into(),
+            target: None,
+            library_names: Vec::new(),
+            optional: Vec::new(),
+            safe: Vec::new(),
+            safe_handle: Vec::new(),
+            comment: Vec::new(),
+            no_module_attributes: false,
+            owned: Vec::new(),
+            wraps: Vec::new(),
+        }
+    }
+}
+
 /// An owned handle type: a pointer returned by `constructors` and released
 /// by `free`.
 ///
-/// Generates a wrapper (e.g. `GzFile<'lib>` for `gzFile`) that calls `free`
-/// when dropped and borrows the bindings struct, so the handle can neither
-/// leak, be freed twice, nor outlive the library. Each constructor gets a
-/// `{name}_owned` method returning `Option<Wrapper>` (`None` for null).
+/// The wrapper (e.g. `GzFile<'lib>` for `gzFile`) borrows the bindings and
+/// calls `free` when dropped, discarding the result. Its `close` method
+/// returns the raw cleanup result and consumes the wrapper even on error.
+/// Use `into_raw` to take responsibility for cleanup if it can require a
+/// retry. An optional cleanup symbol prevents generation of the owner.
+/// Each constructor gets a `{name}_owned` method returning
+/// `Option<Wrapper>` (`None` for null).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Owned {
@@ -140,6 +164,9 @@ pub fn emit_with_warnings(header: &Header, opts: &Options) -> (String, Vec<Strin
             "\n#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]\n\
              #![allow(clippy::all, rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags, rustdoc::bare_urls)]\n",
         );
+    }
+    if let Some(triple) = &opts.target {
+        e.target_guard(triple);
     }
 
     let mut functions = Vec::new();
@@ -619,8 +646,8 @@ impl<'h> Emitter<'h> {
                      ///\n    \
                      /// # Safety\n    \
                      ///\n    \
-                     /// Loading a library runs its initialisers; see\n    \
-                     /// [`dlsym::Library::open`].\n    \
+                     /// Each candidate must satisfy [`dlsym::Bindings::open`],\n    \
+                     /// including ABI compatibility and symbol lifetimes.\n    \
                      pub unsafe fn open_default() -> ::dlsym::Result<Self> {{\n        \
                          // SAFETY: forwarded to the caller.\n        \
                          unsafe {{ <Self as ::dlsym::Bindings>::open_first(Self::LIBRARY_NAMES) }}\n    \

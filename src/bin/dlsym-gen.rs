@@ -21,9 +21,10 @@ Bindings:
                             first header, e.g. zlib.h -> Zlib)
   -l, --lib <file>          library file name tried by the generated
                             `open_default` (repeatable, e.g. -l libz.so.1).
-                            The first one that loads is also probed: symbols
-                            it does not export become #[optional]
+                            Native generation probes the first loadable
+                            library and marks missing symbols #[optional]
       --no-probe            do not open the library to probe its symbols
+      --probe               probe a trusted host library even with --target
       --optional <glob>     mark matching functions and variables #[optional]
                             (repeatable)
       --owned <TYPE=FREE[,CTOR...]>
@@ -68,8 +69,9 @@ Selection (declarations from the headers and the files they #include \"...\"):
       --block <glob>        never bind items whose C name matches (repeatable)
 
 Clang:
-      --target <triple>     generate for this Rust target instead of the host
-                            (add --sysroot etc. after `--` as needed)
+      --target <triple>     generate for this Rust target, checking recognized
+                            target properties at compile time. Disables probing
+                            by default. Add --sysroot after `--` as needed
       --cpp                 parse the headers as C++ (automatic for .hpp, .hh,
                             .hxx): namespaced functions and variables, public
                             static members and trivially copyable types are
@@ -97,7 +99,7 @@ struct Args {
     safe_handle: Vec<String>,
     wraps: Vec<emit::Wrap>,
     owned: Vec<emit::Owned>,
-    no_probe: bool,
+    probe: Option<bool>,
     quiet: bool,
 }
 
@@ -124,7 +126,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
             "--safe-handle" => a.safe_handle.push(value(&arg)?),
             "--wrap" => a.wraps.push(emit::Wrap::parse(&value(&arg)?)?),
             "--owned" => a.owned.push(emit::Owned::parse(&value(&arg)?)?),
-            "--no-probe" => a.no_probe = true,
+            "--no-probe" => a.probe = Some(false),
+            "--probe" => a.probe = Some(true),
             "--header-dir" => a.parse.header_dirs.push(value(&arg)?.into()),
             "--allow" => a.parse.allow.push(value(&arg)?),
             "--block" => a.parse.block.push(value(&arg)?),
@@ -257,13 +260,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let mut parsed = parse::parse(&args.parse).map_err(|e| e.to_string())?;
-    let mut optional = args.optional.clone();
-    if !args.no_probe {
-        let (_, missing, warnings) = dlsym::codegen::probe(&parsed.header, &args.libs);
-        parsed.warnings.extend(warnings);
-        optional.extend(missing);
-    }
+    let parsed = parse::parse(&args.parse).map_err(|e| e.to_string())?;
     let struct_name = args.struct_name.clone().unwrap_or_else(|| {
         // Avoid clashing with a type of the same name (`class Hunspell`).
         let mut name = struct_name_for(&args.headers[0]);
@@ -290,26 +287,16 @@ fn run(args: &Args) -> Result<(), String> {
     let mut emit_opts = emit::Options::default();
     emit_opts.struct_name = struct_name.clone();
     emit_opts.library_names = args.libs.clone();
-    emit_opts.optional = optional;
+    emit_opts.optional = args.optional.clone();
     emit_opts.safe = args.safe.clone();
     emit_opts.safe_handle = args.safe_handle.clone();
     emit_opts.wraps = args.wraps.clone();
     emit_opts.owned = args.owned.clone();
-    emit_opts.comment = vec![
-        format!("Source: {}", headers.join(", ")),
-        format!(
-            "Generator: dlsym-gen {} ({})",
-            env!("CARGO_PKG_VERSION"),
-            parsed.clang_version
-        ),
-        format!(
-            "Target: {} (struct layouts are checked at compile time)",
-            parsed.target.as_deref().unwrap_or("host")
-        ),
-    ];
-    let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit_opts);
+    emit_opts.comment = vec![format!("Source: {}", headers.join(", "))];
+    let generated = parsed.generate(emit_opts, args.probe);
+    let code = generated.code;
     if !args.quiet {
-        for w in parsed.warnings.into_iter().chain(warnings) {
+        for w in generated.warnings {
             eprintln!("warning: {w}");
         }
     }
@@ -382,7 +369,8 @@ fn write_crate(
              //! use {lib_name}::{{Bindings, {struct_name}}};\n\
              //!\n\
              //! # fn main() -> dlsym::Result<()> {{\n\
-             //! // SAFETY: the library's initialisers are trusted.\n\
+             //! // SAFETY: the trusted library matches these bindings and its\n\
+             //! // symbols stay valid until unload.\n\
              //! let lib = unsafe {{ {open} }}?;\n\
              //! # let _ = lib;\n\
              //! # Ok(())\n\
@@ -425,6 +413,13 @@ mod tests {
         assert_eq!(r.libs, ["libx.so.1"]);
         assert_eq!(r.parse.clang_args, ["-DFOO", "-I", "inc"]);
         assert_eq!(r.parse.headers, [PathBuf::from("x.h")]);
+        assert_eq!(r.probe, None);
+        for (flag, probe) in [("--probe", true), ("--no-probe", false)] {
+            let Ok(Command::Run(r)) = a(&["x.h", "--target", "i686-pc-windows-msvc", flag]) else {
+                panic!()
+            };
+            assert_eq!(r.probe, Some(probe));
+        }
     }
 
     #[test]

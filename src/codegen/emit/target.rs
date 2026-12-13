@@ -1,0 +1,130 @@
+//! Compile-time guards for explicit Clang targets.
+
+use std::fmt::Write;
+
+use super::Emitter;
+
+impl Emitter<'_> {
+    pub(super) fn target_guard(&mut self, triple: &str) {
+        let cfg = target_cfg(triple);
+        if cfg.is_empty() {
+            self.warn(format!("cannot check target `{triple}` at compile time"));
+            return;
+        }
+        let message =
+            format!("dlsym bindings generated for {triple} are incompatible with this target");
+        let _ = writeln!(
+            self.out,
+            "\n#[cfg(not(all({})))]\n::core::compile_error!({message:?});",
+            cfg.join(", ")
+        );
+    }
+}
+
+// Clang canonicalizes Rust triples, including OS versions (e.g.
+// arm64-apple-macosx14.0.0) and MSVC toolchain versions. Only emit values
+// recognized by Rust's check-cfg, leaving unusual triples to layout checks.
+fn target_cfg(triple: &str) -> Vec<String> {
+    let mut cfg = Vec::new();
+    let arch = triple.split('-').next().unwrap_or_default();
+    let machine = match arch {
+        "x86_64" | "x86_64h" | "amd64" => Some(("x86_64", 64, "little")),
+        "i386" | "i486" | "i586" | "i686" => Some(("x86", 32, "little")),
+        "aarch64" | "arm64" | "arm64e" => Some(("aarch64", 64, "little")),
+        "aarch64_be" => Some(("aarch64", 64, "big")),
+        "arm64_32" => Some(("aarch64", 32, "little")),
+        "arm64ec" => Some(("arm64ec", 64, "little")),
+        a if a.starts_with("arm") || a.starts_with("thumb") => {
+            let big = a.starts_with("armeb") || a.starts_with("thumbeb");
+            Some(("arm", 32, if big { "big" } else { "little" }))
+        }
+        a if a.starts_with("riscv64") => Some(("riscv64", 64, "little")),
+        a if a.starts_with("riscv32") => Some(("riscv32", 32, "little")),
+        "s390x" => Some(("s390x", 64, "big")),
+        "powerpc64" => Some(("powerpc64", 64, "big")),
+        "powerpc64le" => Some(("powerpc64", 64, "little")),
+        "powerpc" => Some(("powerpc", 32, "big")),
+        "loongarch64" => Some(("loongarch64", 64, "little")),
+        _ => None,
+    };
+    if let Some((arch, mut width, endian)) = machine {
+        if triple.ends_with("x32") || triple.ends_with("ilp32") {
+            width = 32;
+        }
+        cfg.push(format!("target_arch = {arch:?}"));
+        cfg.push(format!("target_pointer_width = \"{width}\""));
+        cfg.push(format!("target_endian = {endian:?}"));
+    }
+    let has = |prefix: &str| triple.split('-').skip(1).any(|p| p.starts_with(prefix));
+    let os = if has("android") {
+        Some("android")
+    } else if has("darwin") || has("macos") {
+        Some("macos")
+    } else {
+        [
+            "windows",
+            "linux",
+            "ios",
+            "watchos",
+            "tvos",
+            "freebsd",
+            "netbsd",
+            "openbsd",
+            "dragonfly",
+            "illumos",
+            "solaris",
+        ]
+        .into_iter()
+        .find(|o| has(o))
+    };
+    if let Some(os) = os {
+        cfg.push(format!("target_os = {os:?}"));
+        if matches!(os, "linux" | "windows")
+            && let Some(env) = ["msvc", "musl", "gnu"].into_iter().find(|e| has(e))
+        {
+            cfg.push(format!("target_env = {env:?}"));
+        }
+    }
+    cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_clang_triples() {
+        for (triple, expected) in [
+            (
+                "i686-pc-windows-msvc19.33.0",
+                ["x86", "32", "little", "windows", "msvc"],
+            ),
+            (
+                "arm64-apple-macosx11.0.0",
+                ["aarch64", "64", "little", "macos", ""],
+            ),
+            (
+                "s390x-unknown-linux-gnu",
+                ["s390x", "64", "big", "linux", "gnu"],
+            ),
+            (
+                "x86_64-unknown-linux-gnux32",
+                ["x86_64", "32", "little", "linux", "gnu"],
+            ),
+            (
+                "aarch64-unknown-linux-android24",
+                ["aarch64", "64", "little", "android", ""],
+            ),
+        ] {
+            let keys = ["arch", "pointer_width", "endian", "os", "env"];
+            let expected: Vec<_> = keys
+                .into_iter()
+                .zip(expected)
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(key, value)| format!("target_{key} = {value:?}"))
+                .collect();
+            assert_eq!(target_cfg(triple), expected);
+        }
+        assert!(target_cfg("unknown-unknown-unknown").is_empty());
+    }
+}
