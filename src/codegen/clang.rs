@@ -231,6 +231,7 @@ pub(crate) const CONSTRUCTOR: c_int = 24;
 pub(crate) const DESTRUCTOR: c_int = 25;
 pub(crate) const TYPE_ALIAS_DECL: c_int = 36;
 pub(crate) const CXX_BASE_SPECIFIER: c_int = 44;
+pub(crate) const ASM_LABEL_ATTR: c_int = 407;
 pub(crate) const MACRO_DEFINITION: c_int = 501;
 pub(crate) const INCLUSION_DIRECTIVE: c_int = 503;
 
@@ -273,10 +274,13 @@ pub(crate) const TYPE_ELABORATED: c_int = 119;
 pub(crate) const TYPE_ATTRIBUTED: c_int = 163;
 
 // Calling conventions.
+pub(crate) const CALLCONV_DEFAULT: c_int = 0;
+pub(crate) const CALLCONV_C: c_int = 1;
 pub(crate) const CALLCONV_X86_STDCALL: c_int = 2;
 pub(crate) const CALLCONV_X86_FASTCALL: c_int = 3;
 pub(crate) const CALLCONV_X86_THISCALL: c_int = 4;
-pub(crate) const CALLCONV_X86_VECTORCALL: c_int = 12;
+pub(crate) const CALLCONV_WIN64: c_int = 10;
+pub(crate) const CALLCONV_X86_64_SYSV: c_int = 11;
 
 // Misc enums.
 pub(crate) const LINKAGE_EXTERNAL: c_int = 4;

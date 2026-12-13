@@ -71,6 +71,9 @@ pub struct Parsed {
     pub clang_version: String,
     /// The target triple clang parsed for (layouts are only valid there).
     pub target: Option<String>,
+    /// Whether the caller selected a target or architecture, including
+    /// through clang arguments such as `--target` or `-m32`.
+    pub explicit_target: bool,
 }
 
 /// Errors produced while parsing headers.
@@ -136,6 +139,21 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
                 .is_some_and(|e| matches!(e, "hpp" | "hh" | "hxx" | "h++" | "H"))
         });
     let args = clang_args(&user_args, cpp);
+    // The final language override wins over an extension or --cpp.
+    let cpp = args
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, arg)| {
+            let lang = arg.strip_prefix("-x")?;
+            let lang = if lang.is_empty() {
+                args.get(i + 1)?
+            } else {
+                lang
+            };
+            Some(lang.contains("++"))
+        })
+        .unwrap_or(cpp);
 
     let tu = Tu::parse(
         lib,
@@ -162,8 +180,15 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     }
     warnings.extend(errors);
 
-    let target = tu.target_triple();
-    let mut ctx = Ctx::new(&tu, opts, inputs);
+    let target = tu.target_triple().or_else(|| opts.target.clone());
+    let explicit_target = user_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-target" | "--target" | "-m32" | "-m64" | "-mx32" | "-arch"
+        ) || arg.starts_with("--target=")
+            || arg.starts_with("-target=")
+    });
+    let mut ctx = Ctx::new(&tu, opts, inputs, cpp, target.as_deref());
     ctx.warnings = warnings;
     let top = ctx.top_level();
     let headers = ctx.select_files(&top);
@@ -181,6 +206,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
         warnings: ctx.warnings,
         clang_version,
         target,
+        explicit_target,
     })
 }
 
@@ -276,6 +302,9 @@ struct RecordReq<'tu> {
 struct Ctx<'tu, 'o> {
     tu: &'tu Tu<'tu>,
     opts: &'o Options,
+    cpp: bool,
+    x86_64: bool,
+    apple: bool,
     selected: HashSet<String>,
     /// File stems of the input headers (`pcap` for `pcap.h`).
     input_stems: Vec<String>,
@@ -306,10 +335,19 @@ struct Ctx<'tu, 'o> {
 }
 
 impl<'tu, 'o> Ctx<'tu, 'o> {
-    fn new(tu: &'tu Tu<'tu>, opts: &'o Options, inputs: HashSet<String>) -> Self {
+    fn new(
+        tu: &'tu Tu<'tu>,
+        opts: &'o Options,
+        inputs: HashSet<String>,
+        cpp: bool,
+        target: Option<&str>,
+    ) -> Self {
         Ctx {
             tu,
             opts,
+            cpp,
+            x86_64: target.map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64-")),
+            apple: target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")),
             selected: inputs,
             input_stems: opts
                 .headers
@@ -521,24 +559,30 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                 clang::FUNCTION_DECL if self.name_allowed(&name) => self.add_function(c),
                 clang::VAR_DECL if self.name_allowed(&name) => self.add_var(c),
                 clang::STRUCT_DECL | clang::UNION_DECL | clang::CLASS_DECL
-                    if !c.is_anonymous() && self.name_allowed(&name) =>
+                    if !c.is_anonymous() && !self.opts.block.iter().any(|p| glob(p, &name)) =>
                 {
+                    // An explicit allow pattern may select a method alone.
+                    // Its class is a dependency even when it does not match.
+                    let before = self.funcs.len();
+                    if self.cpp && c.is_definition() {
+                        self.add_members(c);
+                    }
+                    if before == self.funcs.len() && !self.name_allowed(&name) {
+                        continue;
+                    }
                     // Non-trivial C++ classes are only usable behind
                     // pointers: a bitwise copy would skip their copy
                     // constructor and destructor.
                     let full = c.definition().is_some() && self.is_trivial(c);
                     self.require_record(c, full);
-                    if c.is_definition() {
-                        if !full {
-                            let ty = c.cursor_type();
-                            let usr = c.canonical().usr();
-                            if let (Some(size), Some(align), Some(r)) =
-                                (ty.size(), ty.align(), self.records.get_mut(&usr))
-                            {
-                                r.opaque_layout = Some((size, align));
-                            }
+                    if c.is_definition() && !full {
+                        let ty = c.cursor_type();
+                        let usr = c.canonical().usr();
+                        if let (Some(size), Some(align), Some(r)) =
+                            (ty.size(), ty.align(), self.records.get_mut(&usr))
+                        {
+                            r.opaque_layout = Some((size, align));
                         }
-                        self.add_members(c);
                     }
                 }
                 clang::ENUM_DECL
@@ -593,13 +637,27 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         }
     }
 
-    /// The Rust name and, for C++ declarations, the mangled symbol of a
-    /// function or variable. `None` (with a warning) if libclang cannot
-    /// mangle it.
+    /// The Rust name and, if different, the linker name of an export.
     fn symbol_names(&mut self, c: Cursor<'tu>) -> Option<(String, Option<String>)> {
         let spelling = c.spelling();
         let rust = scoped_name(c);
         let mut mangled = c.mangling();
+        // An explicit asm label overrides both normal C decoration and
+        // C++ mangling. On Mach-O dlsym omits the assembler's leading '_'.
+        if mangled.as_deref() != Some(&spelling)
+            && let Some(attr) = c
+                .children()
+                .into_iter()
+                .find(|a| a.kind() == clang::ASM_LABEL_ATTR)
+        {
+            let label = attr.spelling();
+            let symbol = if self.apple {
+                label.strip_prefix('_').unwrap_or(&label)
+            } else {
+                &label
+            };
+            return Some((rust, Some(symbol.to_owned())));
+        }
         // MSVC only emits a complete-object destructor (`??_D`) for classes
         // with virtual bases; the regular one (`??1`) is the base-object
         // variant, which libclang lists first.
@@ -609,7 +667,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         {
             mangled = Some(base);
         }
-        match mangled.as_deref().and_then(cpp_symbol) {
+        match mangled.as_deref().filter(|_| self.cpp).and_then(cpp_symbol) {
             Some(symbol) => Some((rust, Some(symbol.to_owned()))),
             None if rust != spelling => {
                 self.warn(format!(
@@ -642,7 +700,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         }
         // C++ inline functions are only exported if the library happens to
         // use them out of line.
-        if link_name.is_some() && c.is_inline() {
+        if self.cpp && c.is_inline() {
             return;
         }
         let symbol = link_name.clone().unwrap_or_else(|| name.clone());
@@ -650,6 +708,17 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             return;
         }
         let ty = c.cursor_type();
+        let variadic = ty.kind() == clang::TYPE_FUNCTION_PROTO && ty.is_variadic();
+        // C linkage does not preclude a C++ exception. A destructor may
+        // likewise be declared noexcept(false).
+        let unwind = self.cpp && c.is_noexcept() != Some(true);
+        let abi = match abi(ty.calling_convention(), self.x86_64, variadic, unwind) {
+            Ok(abi) => abi,
+            Err(why) => {
+                self.warn(format!("skipped function `{name}`: {why}"));
+                return;
+            }
+        };
         let mut params = Vec::new();
         let mut member = None;
         if let Some(kind) = member_kind {
@@ -675,22 +744,8 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         // Constructors return `this` on some ABIs (MSVC, 32-bit ARM);
         // ignoring it is compatible.
         let ret = self.convert(c.result_type(), true);
-        let mut abi = abi(ty.calling_convention());
-        // A C++ exception unwinding through a `"C"` function aborts the
-        // process; `"C-unwind"` lets it propagate as a panic would.
-        // Destructors are implicitly `noexcept`.
-        if link_name.is_some()
-            && member_kind != Some(MemberKind::Destructor)
-            && c.is_noexcept() != Some(true)
-        {
-            abi = match abi {
-                Abi::C => Abi::CUnwind,
-                Abi::Thiscall => Abi::ThiscallUnwind,
-                other => other,
-            };
-        }
         let mut doc = c.comment();
-        if link_name.is_some() {
+        if self.cpp && link_name.is_some() {
             let sig = format!("C++: `{}`", qualified_name(c));
             doc = Some(match doc {
                 Some(d) => format!("{d}\n\n{sig}"),
@@ -702,7 +757,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             link_name,
             params,
             ret,
-            variadic: ty.kind() == clang::TYPE_FUNCTION_PROTO && ty.is_variadic(),
+            variadic,
             abi,
             doc,
             member,
@@ -935,6 +990,11 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
     }
 
     fn fn_ptr(&mut self, ft: CType<'tu>) -> Type {
+        let variadic = ft.kind() == clang::TYPE_FUNCTION_PROTO && ft.is_variadic();
+        let abi = match abi(ft.calling_convention(), self.x86_64, variadic, false) {
+            Ok(abi) => abi,
+            Err(why) => return Type::Unsupported(why),
+        };
         let params = ft
             .args()
             .into_iter()
@@ -943,8 +1003,8 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         Type::FnPtr {
             params,
             ret: Box::new(self.convert(ft.result(), true)),
-            variadic: ft.kind() == clang::TYPE_FUNCTION_PROTO && ft.is_variadic(),
-            abi: abi(ft.calling_convention()),
+            variadic,
+            abi,
         }
     }
 
@@ -1605,14 +1665,23 @@ fn is_function_type(t: CType<'_>) -> bool {
     )
 }
 
-fn abi(cc: std::ffi::c_int) -> Abi {
-    match cc {
-        clang::CALLCONV_X86_STDCALL => Abi::Stdcall,
-        clang::CALLCONV_X86_FASTCALL => Abi::Fastcall,
-        clang::CALLCONV_X86_THISCALL => Abi::Thiscall,
-        clang::CALLCONV_X86_VECTORCALL => Abi::Vectorcall,
-        _ => Abi::C,
+fn abi(cc: std::ffi::c_int, x86_64: bool, variadic: bool, unwind: bool) -> Result<Abi, String> {
+    let (plain, unwinding) = match cc {
+        clang::CALLCONV_C | clang::CALLCONV_DEFAULT => (Abi::C, Abi::CUnwind),
+        clang::CALLCONV_X86_STDCALL => (Abi::Stdcall, Abi::StdcallUnwind),
+        clang::CALLCONV_X86_FASTCALL => (Abi::Fastcall, Abi::FastcallUnwind),
+        clang::CALLCONV_X86_THISCALL => (Abi::Thiscall, Abi::ThiscallUnwind),
+        clang::CALLCONV_WIN64 if x86_64 => (Abi::Win64, Abi::Win64Unwind),
+        clang::CALLCONV_X86_64_SYSV if x86_64 => (Abi::SysV64, Abi::SysV64Unwind),
+        _ => return Err(format!("unsupported clang calling convention {cc}")),
+    };
+    if variadic && plain != Abi::C {
+        return Err(format!(
+            "unsupported variadic {} calling convention",
+            plain.as_str()
+        ));
     }
+    Ok(if unwind { unwinding } else { plain })
 }
 
 fn builtin(kind: std::ffi::c_int, t: CType<'_>) -> Type {

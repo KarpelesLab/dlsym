@@ -147,3 +147,136 @@ fn plain_char_bitfields_respect_target_signedness() {
         assert_eq!(fields[1].ty, expected);
     }
 }
+
+#[test]
+fn calling_conventions_are_explicit_for_functions_and_callbacks() {
+    use dlsym::codegen::ir::{Abi, Item, Type};
+    let mut opts = header(
+        "calling.h",
+        r#"
+      int normal(int a);
+      int alternate(int a) __attribute__((ms_abi));
+      typedef int (*Alternate)(int a) __attribute__((ms_abi));
+      int unsupported_vector(int a) __attribute__((vectorcall));
+      typedef int (*Vector)(int a) __attribute__((vectorcall));
+      int pass_vector(Vector f);
+      int variadic(int n, ...) __attribute__((ms_abi));
+    "#,
+    );
+    opts.target = Some("x86_64-unknown-linux-gnu".into());
+    opts.clang_args.push("-nostdinc".into());
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    assert!(parsed.explicit_target);
+    let mut normal = false;
+    let mut alternate = false;
+    let mut callback = false;
+    for item in parsed.header.items {
+        match item {
+            Item::Function(f) if f.name == "normal" => normal = f.abi == Abi::C,
+            Item::Function(f) if f.name == "alternate" => alternate = f.abi == Abi::Win64,
+            Item::Typedef(t) if t.name == "Alternate" => {
+                callback = matches!(
+                    t.ty,
+                    Type::FnPtr {
+                        abi: Abi::Win64,
+                        ..
+                    }
+                )
+            }
+            Item::Function(_) | Item::Typedef(_) => panic!("unexpected item {item:?}"),
+            _ => {}
+        }
+    }
+    assert!(normal && alternate && callback);
+    for name in ["unsupported_vector", "Vector", "pass_vector", "variadic"] {
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains(name) && w.contains("calling convention")),
+            "{:?}",
+            parsed.warnings
+        );
+    }
+}
+
+#[test]
+fn explicit_asm_labels_are_c_link_names() {
+    use dlsym::codegen::ir::{Abi, Item};
+    let opts = header(
+        "alias.h",
+        r#"
+        extern int remapped(int n) __asm__("remapped64");
+        extern int counter __asm__("real_counter");
+    "#,
+    );
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    assert!(
+        parsed
+            .header
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Function(f)
+        if f.name=="remapped" && f.symbol()=="remapped64" && f.abi==Abi::C))
+    );
+    assert!(parsed.header.items.iter().any(|i| matches!(i, Item::Var(v)
+        if v.name=="counter" && v.symbol()=="real_counter")));
+}
+
+#[test]
+fn method_allowlist_selects_its_class_and_cpp_exceptions_follow_the_declaration() {
+    use dlsym::codegen::ir::{Abi, Item};
+    let mut opts = header(
+        "allow.hpp",
+        r#"
+        class Thing {
+        public:
+            int get() const noexcept;
+            int ignore();
+            ~Thing() noexcept(false);
+        };
+        extern "C" void can_throw();
+        extern "C" void no_throw() noexcept;
+    "#,
+    );
+    opts.clang_args = vec![
+        "-target".into(),
+        "x86_64-unknown-linux-gnu".into(),
+        "-nostdinc".into(),
+    ];
+    opts.allow = ["Thing::get", "Thing::~Thing", "can_throw", "no_throw"]
+        .map(str::to_string)
+        .to_vec();
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    assert!(
+        parsed
+            .header
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Record(r) if r.name=="Thing"))
+    );
+    let funcs: Vec<_> = parsed
+        .header
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some((f.name.as_str(), f.abi)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        funcs,
+        [
+            ("Thing_get", Abi::C),
+            ("Thing_destroy", Abi::CUnwind),
+            ("can_throw", Abi::CUnwind),
+            ("no_throw", Abi::C)
+        ]
+    );
+}

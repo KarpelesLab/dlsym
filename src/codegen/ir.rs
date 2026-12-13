@@ -91,14 +91,26 @@ pub enum Abi {
     CUnwind,
     /// `__stdcall` (32-bit Windows).
     Stdcall,
+    /// `__stdcall` allowing unwinding.
+    StdcallUnwind,
     /// `__fastcall` (32-bit Windows).
     Fastcall,
+    /// `__fastcall` allowing unwinding.
+    FastcallUnwind,
     /// `__thiscall` (32-bit Windows).
     Thiscall,
     /// `__thiscall`, for C++ member functions that may unwind.
     ThiscallUnwind,
     /// `__vectorcall`.
     Vectorcall,
+    /// Microsoft x86-64 calling convention.
+    Win64,
+    /// Microsoft x86-64 calling convention allowing unwinding.
+    Win64Unwind,
+    /// System V x86-64 calling convention.
+    SysV64,
+    /// System V x86-64 calling convention allowing unwinding.
+    SysV64Unwind,
 }
 
 impl Abi {
@@ -108,10 +120,16 @@ impl Abi {
             Abi::C => "C",
             Abi::CUnwind => "C-unwind",
             Abi::Stdcall => "stdcall",
+            Abi::StdcallUnwind => "stdcall-unwind",
             Abi::Fastcall => "fastcall",
+            Abi::FastcallUnwind => "fastcall-unwind",
             Abi::Thiscall => "thiscall",
             Abi::ThiscallUnwind => "thiscall-unwind",
             Abi::Vectorcall => "vectorcall",
+            Abi::Win64 => "win64",
+            Abi::Win64Unwind => "win64-unwind",
+            Abi::SysV64 => "sysv64",
+            Abi::SysV64Unwind => "sysv64-unwind",
         }
     }
 }
@@ -122,7 +140,7 @@ impl Abi {
 pub struct Function {
     /// The Rust name (the symbol name for C functions).
     pub name: String,
-    /// The symbol name when it differs from `name` (mangled C++ names).
+    /// The export name when it differs from `name` (C aliases or mangled C++ names).
     pub link_name: Option<String>,
     /// The parameters, in order.
     pub params: Vec<Param>,
@@ -177,7 +195,7 @@ pub struct Param {
 pub struct Var {
     /// The Rust name (the symbol name for C variables).
     pub name: String,
-    /// The symbol name when it differs from `name` (mangled C++ names).
+    /// The export name when it differs from `name` (C aliases or mangled C++ names).
     pub link_name: Option<String>,
     /// The variable's type.
     pub ty: Type,
