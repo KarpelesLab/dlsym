@@ -15,6 +15,7 @@ dlsym::library! {
             /// Safe to call from any thread.
             #[cfg(not(windows))]
             pub safe fn getpid() -> c_int;
+            /// Returns the current process ID through the Windows C runtime.
             #[cfg(windows)]
             #[link_name = "_getpid"]
             pub safe fn getpid() -> c_int;
