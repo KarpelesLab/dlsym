@@ -320,3 +320,20 @@ fn non_unicode_library_paths() {
     let err = unsafe { Library::open(name) }.unwrap_err();
     assert!(matches!(err, Error::Open {path, ..} if path == name));
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn explicit_x86_64_calling_conventions() {
+    unsafe extern "win64" fn win_sum(a: u32, b: u32) -> u32 {
+        a.wrapping_add(b)
+    }
+    unsafe extern "sysv64" fn sysv_sum(a: u32, b: u32) -> u32 {
+        a.wrapping_add(b)
+    }
+    fn sum<T: dlsym::FnPtr<Args = (u32, u32), Output = u32>>(f: T) -> u32 {
+        // SAFETY: both functions below accept arbitrary u32 inputs.
+        unsafe { f.call((3, 4)) }
+    }
+    assert_eq!(sum(win_sum as unsafe extern "win64" fn(_, _) -> _), 7);
+    assert_eq!(sum(sysv_sum as unsafe extern "sysv64" fn(_, _) -> _), 7);
+}
