@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`Bindings::load` now requires `unsafe`.** Check the selected
+  library's ABI, safe item contracts and provider lifetimes. Typed pointer
+  reconstruction through `SymbolType::from_address` also requires `unsafe`.
+- Removed the `libc` crate. Use `oscall` for path conversion on supported
+  targets and declare the Unix loader ABI directly.
+- Explicit generator targets disable host probing by default. Use `--probe`
+  or `.probe(true)` to opt in.
+
+### Added
+
+- Fullrust target generation, compile-time target checks, transitive header
+  tracking, 128-bit bitfields and x86-64 Win64 and System V calling conventions.
+- Generated owned handles expose `close(self)` to report cleanup status.
+  It consumes the owner even when cleanup fails.
+
+### Fixed
+
+- Retain global symbol providers on glibc Linux and distinguish missing,
+  null and trampoline creation errors on fullrust.
+- Resolve mutually exclusive declarations correctly and use the same
+  defaults for both generator constructors.
+- Validate by-value layouts, cleanup functions, wrapper parameters and
+  shared lengths. Preserve C aliases, integer casts and active macro definitions.
+
 ## [0.1.1](https://github.com/KarpelesLab/dlsym/compare/v0.1.0...v0.1.1) - 2026-11-28
 
 ### Added

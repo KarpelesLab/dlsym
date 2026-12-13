@@ -4,7 +4,7 @@ A single crate, `dlsym`:
 
 | Part                           | Role                                                          |
 |--------------------------------|---------------------------------------------------------------|
-| library (default)              | Runtime loader. Only depends on `libc` / `windows-sys` (`dldota` on fullrust). |
+| library (default)              | Native loader ABI with `oscall` path conversion where supported, `windows-sys` on Windows and `dldota` on fullrust. |
 | `codegen` feature              | `dlsym::codegen`: C header → Rust generator, for `build.rs`.  |
 | `dlsym-gen` binary (`codegen`) | Command-line front end to `dlsym::codegen`.                   |
 
@@ -17,7 +17,9 @@ or gate any new one to the binary.
 
 1. **No dangling symbols through safe code.** `Symbol<'lib, T>` borrows its
    `Library`, `ArcSymbol<T>` owns a share of it, and `library!` structs own it
-   outright. Raw pointers only leave through `unsafe` methods.
+   outright. The untyped address from `as_ptr` carries no lifetime. Typed
+   function pointer extraction requires `unsafe`. Global lookups have
+   separate provider lifetime requirements documented on `Library::get`.
 2. **No `Deref<Target = T>`.** libloading's `*sym` copies the function
    pointer out, after which nothing prevents it from outliving the library.
    Functions are invoked through `call` (or `with` for variadics) instead.
@@ -85,9 +87,9 @@ or gate any new one to the binary.
       `dladdr`, `GetModuleFileNameW`)
 - [x] Platform notes: unload safety, thread-local data symbols, `dlerror`
       thread-safety, lazy binding
-- [ ] **Open question:** should `get` be safe? Every use of a sealed symbol
-      type already requires `unsafe`, so its safety contract could move
-      there.
+- [x] Keep `get` and `Bindings::load` unsafe so that the caller verifies
+      ABI compatibility and provider lifetimes. On glibc Linux the global
+      handle retains the shared object containing each resolved address.
 
 ### `library!`
 
@@ -107,8 +109,12 @@ or gate any new one to the binary.
       including the end-to-end bitfield checks
 - [x] Function-like macros that wrap a single call (e.g. zlib's
       `deflateInit`) as helper methods
-- [x] Cross-generation: `--target` (mapped to clang's triple), recorded in
-      the output; layout assertions reject bindings built for another target
+- [x] Cross-generation with `--target`, compile-time checks of recognized
+      target properties, and opt-in host probing for explicit targets
+- [x] `Generated::headers` and `Generated::warnings` for build scripts
+- [x] Target-aware character signedness and bitfield accessors up to 128 bits
+- [x] Preserve explicit Win64 and System V x86-64 calling conventions and
+      skip unsupported by-value layouts
 - [ ] Generate for several targets and merge them with `#[cfg]`
 
 ### C++
@@ -152,9 +158,10 @@ The step from *bindings* to *safe bindings*:
       `slice=PTR/LEN`, `out=NAME`, `ret=nonzero|negative|errno|static-str`,
       `safe`. Library functions get a suffixed `NAME_rs` method next to the
       raw one; handle methods and constructors apply them directly
-- [x] Nullable strings (`str?` → `Option<&CStr>`); out-parameters of
-      `--owned` handle types return the RAII wrapper, released on every
-      path (`sqlite3_open_rs` → `Result<Sqlite3Owned, c_int>`)
+- [x] Nullable strings (`str?` → `Option<&CStr>`) and owned out-parameters
+      (`sqlite3_open_rs` → `Result<Sqlite3Owned, c_int>`)
+- [x] Validate named conversions and shared slice lengths, require a
+      cleanup function for owners, and expose cleanup status via `close`
 - [ ] Possibly ship annotation sets for common system libraries
 
 ### Release
@@ -162,4 +169,4 @@ The step from *bindings* to *safe bindings*:
 - [x] release-plz: versioning, changelog and crates.io publishing on
       `master`, with prebuilt `dlsym-gen` binaries attached to each release
 - [x] Examples: `symbols` (borrowed symbols, variadics) and `bindings` (`library!`)
-- [ ] 0.1.0 once the safety layer's shape is settled (0.0.x until then)
+- [x] First 0.1 release on 2026-11-05. See [CHANGELOG.md](CHANGELOG.md).

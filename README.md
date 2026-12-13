@@ -6,14 +6,17 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.95-orange.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bindings around the platform's dynamic library loading primitives with greatly
-improved memory safety. The most important safety guarantee of this library
-is the prevention of dangling symbols that may occur after a library is
-unloaded.
+Load shared libraries at run time and keep each symbol tied to its library
+handle. **`dlsym-gen`** turns C headers into a Rust module or crate. Building
+the generated bindings requires neither LLVM nor a link-time dependency on
+the library being loaded.
 
-It comes with **`dlsym-gen`**, which turns C headers into Rust bindings (or a
-whole crate) that load the library at run time: no link-time dependency, no
-`-sys` crate, and no LLVM needed to build.
+The crate has no Cargo dependency on `libc`. On Unix it declares the native
+loader functions directly. `dlopen` and `dlsym` are userspace functions.
+On supported Linux architectures, macOS and fullrust, `oscall` prepares
+paths for the loader. Other Unix targets use `CString`. Windows uses
+`windows-sys`. See [fullrust](#static-libc-free-binaries-fullrust) for
+static hosts.
 
 ## Loading symbols
 
@@ -24,23 +27,25 @@ use dlsym::Library;
 let libm = unsafe { Library::open("libm.so.6")? };
 // SAFETY: `cos` has this signature.
 let cos = unsafe { libm.get::<unsafe extern "C" fn(f64) -> f64>(c"cos")? };
-// SAFETY: `cos` is defined for every `f64`.
+// drop(libm); // Rejected here because the next line still uses cos.
+// SAFETY: 0.0 is a valid argument for cos.
 assert_eq!(unsafe { cos.call((0.0,)) }, 1.0);
-// drop(libm) here would not compile: `cos` borrows it.
+drop(libm); // OK after the last use of cos.
 ```
 
 - `Symbol<'lib, T>` borrows its `Library`, so the borrow checker rejects
   unloading while a symbol is in use.
-- Symbols don't `Deref` to the raw pointer. Functions are called with
-  `call((args,))`, variadic ones with `with(|f| f(..))`, and the raw pointer
-  only comes out through `unsafe fn into_inner`.
+- Call functions with `call((args,))` and variadic functions with
+  `with(|f| f(..))`. Extracting a typed function pointer requires `unsafe`.
+  `as_ptr()` exposes the untyped address for inspection. It carries no
+  lifetime and does not keep anything loaded.
 - `ArcSymbol<T>` (from `Library::get_arc`) keeps the library alive through an
   `Arc`, and `Library::leak` gives `'static` symbols, both without
   `transmute`.
 - Only `unsafe extern` function pointers and raw data pointers can be
   requested: `get::<u64>` and safe `extern "C" fn` types don't compile.
-- A symbol whose address is null (`NullSymbol`) is told apart from a missing
-  one (`SymbolNotFound`).
+- Looking up a missing symbol returns `SymbolNotFound`. A symbol with a null
+  address returns `NullSymbol` for functions and a null pointer for data.
 - `Library::path()` and `AddressInfo::of(ptr)` / `Symbol::info()` (which
   library, and which symbol, an address belongs to).
 - `Library::open_first([...])`, `Library::this()`, `library_filename("z")`,
@@ -48,6 +53,14 @@ assert_eq!(unsafe { cos.call((0.0,)) }, 1.0);
   `DEEPBIND`, `dlvsym`) and `os::windows::OpenOptions`
   (`LOAD_LIBRARY_SEARCH_*`, already-loaded modules; loader error dialogs are
   suppressed).
+
+For symbols in unloadable libraries, open the provider directly when possible.
+`Library::this()` can search several libraries on Unix and fullrust. Keep the
+provider loaded through lookup. On glibc Linux, the lookup handle then
+retains the shared object containing each resolved address until the handle
+closes. On other platforms, or for addresses outside a loaded image, keep
+the provider alive for every use, including through an `ArcSymbol` or leaked
+handle. Use thread-local data only on the thread that resolved it.
 
 ## Binding a whole API
 
@@ -61,7 +74,7 @@ use dlsym::Bindings;
 dlsym::library! {
     pub struct LibC {
         unsafe extern "C" {
-            pub safe fn abs(x: c_int) -> c_int;              // callable without `unsafe`
+            pub safe fn getpid() -> c_int;                   // callable without `unsafe`
             pub fn strlen(s: *const c_char) -> usize;        // an `unsafe` method
             pub fn printf(fmt: *const c_char, ...) -> c_int; // variadic
             #[optional]                                      // may be missing
@@ -73,16 +86,23 @@ dlsym::library! {
     }
 }
 
-// SAFETY: libc's initialisers are trusted.
+// SAFETY: this glibc version matches these bindings and is safe to load.
 let libc = unsafe { LibC::open("libc.so.6")? };
-assert_eq!(libc.abs(-4), 4);
+assert_eq!(libc.getpid() as u32, std::process::id());
 assert_eq!(unsafe { libc.strlen(c"abc".as_ptr()) }, 3);
 unsafe { libc.printf().with(|f| f(c"%d\n".as_ptr(), 42)) };
 ```
 
 Every non-`#[optional]` symbol is resolved when the struct is created, so a
-call is a constant-index load plus the call itself. The function pointers
-live inside the struct next to the library, so they cannot outlive it.
+call is a constant-index load plus the call itself. Mutually exclusive
+`#[cfg]` declarations may use the same Rust name.
+
+Loading an existing handle **now requires an unsafe call** such as
+`unsafe { LibC::load(lib) }`. For `load`, `open`, `open_first` and generated
+`open_default`, verify each candidate's ABI, version and contracts. A name
+match alone cannot establish these. Every `safe` item must support all inputs
+and concurrent uses its Rust API permits. Bind only stable, non-thread-local
+data as statics.
 
 ## Generating bindings from C headers
 
@@ -109,6 +129,7 @@ let z = unsafe { Zlib::open_default() }?;       // tries each -l name in turn
 let mut strm = z_stream::default();             // zeroed, like C's `= {0}`
 let rc = unsafe { z.deflateInit(&mut strm, Z_BEST_COMPRESSION) }; // the C macro
 assert_eq!(rc, Z_OK);                           // #defines become constants
+assert_eq!(unsafe { z.deflateEnd(&mut strm) }, Z_OK);
 ```
 
 What it handles:
@@ -123,23 +144,22 @@ What it handles:
   `deflateInit(strm, level)`) become methods too.
 - Owned handles: `--owned gzFile=gzclose,gzopen` generates a `GzFile<'lib>`
   that calls `gzclose` when dropped, and a `gzopen_owned` constructor. The
-  handle borrows the bindings, so it cannot leak, be closed twice, or outlive
-  the library. Functions taking the handle first become its methods
-  (`f.gzwrite(..)`, or `h.get()` for `demo_handle_get(h)`), and
+  handle borrows the bindings. If cleanup is optional or missing, generation
+  skips the owner and reports a warning. Functions taking the handle first
+  become methods (`f.gzwrite(..)` or `h.get()` for `demo_handle_get(h)`), and
   `--safe-handle gzeof` makes a method safe while the raw function, which
   would accept any pointer, stays `unsafe`.
-- Struct layouts are checked at compile time against the C compiler's
-  (`size_of`, `align_of`, `offset_of!`). `--target` generates for another
-  platform; bindings built for the wrong one fail to compile.
+- Generated records have compile-time layout assertions for size, alignment
+  and field offsets. Unsupported by-value layouts and calling conventions
+  produce warnings. Pointers to opaque records can still be used.
 - It binds what the given headers declare, plus the headers they include
   with `#include "..."` (`--header-dir` adds more). Types from elsewhere are
   pulled in as needed: in full when used by value, opaque when only used
   behind pointers.
 - Headers often declare functions that only some builds of a library export
-  (sqlite's Windows-only functions, optional features). With `-l`, the
-  generator opens the installed library and marks whatever it lacks
-  `#[optional]`, so the bindings still load; calling such a function returns
-  `None`.
+  (SQLite's Windows-only functions, optional features). By default a native
+  run with `-l` opens the installed library and marks missing exports
+  `#[optional]`. Calling a missing optional function returns `None`.
 - `--allow`/`--block` filter by name, `--optional` marks more symbols that
   may be missing, and `--safe` declares functions callable without
   `unsafe`. Unsupported items (e.g. `long double`) are skipped with a
@@ -150,6 +170,22 @@ What it handles:
   PulseAudio, ncurses, readline, libpcap, libusb, libudev, libevent,
   libjpeg, libtiff, libwebp, fontconfig, gdbm and libuuid: every generated
   module compiles.
+
+### Cross-compilation and build scripts
+
+Pass `--target` or `Builder::target` and supply the target's headers and
+sysroot. Generated code checks recognized properties such as architecture,
+pointer width, byte order, OS and ABI, even for function-only headers.
+These checks cannot verify a particular library version or every ABI detail.
+
+An explicit target disables host probing by default. `--no-probe` or
+`.probe(false)` also disables it for native runs. Use `--probe` or
+`.probe(true)` only if the host library is trusted and its exports match
+the target. In a build script, watch each path in `Generated::headers`
+and forward `Generated::warnings` to Cargo. See the
+[`Builder` example](src/codegen/mod.rs).
+
+### Typed wrappers
 
 Typed wrappers turn C strings, `(pointer, length)` pairs, out-parameters
 and error codes into Rust types. Each annotated function keeps its raw
@@ -162,18 +198,39 @@ dlsym-gen sqlite3.h -l libsqlite3.so.0 --owned sqlite3=sqlite3_close \
     --wrap 'sqlite3_exec:str=sql,ret=nonzero' \
     --wrap 'sqlite3_libversion:ret=static-str,safe'
 dlsym-gen zlib.h -l libz.so.1 --owned gzFile=gzclose,gzopen \
-    --wrap gzopen:str --wrap 'gzwrite:slice=buf/len,ret=negative,safe'
+    --wrap gzopen:str --wrap 'gzwrite:slice=buf/len' --safe-handle gzwrite
 ```
 
 ```rust
+use std::ptr::null_mut;
+
+// SAFETY: the installed libraries match the headers used for generation.
+let s = unsafe { Sqlite3::open_default() }.unwrap();
+let z = unsafe { Zlib::open_default() }.unwrap();
 let mut db = s.sqlite3_open_rs(c":memory:")?;          // Result<Sqlite3Owned, c_int>
 unsafe { db.exec(c"create table t(x)", None, null_mut(), null_mut()) }?;
-let v = s.sqlite3_libversion_rs();                     // Option<&CStr>, safe
-// `db` is closed when dropped, and so is the handle sqlite3_open returns
-// on failure.
+let version = s.sqlite3_libversion_rs().unwrap();
+assert!(!version.is_empty());
+assert_eq!(db.close(), SQLITE_OK);
+
 let mut f = unsafe { z.gzopen_owned(c"out.gz", c"wb") }.unwrap();
-f.gzwrite(b"hello")?;                                  // &[u8] in, Result out
+assert_eq!(f.gzwrite(b"hello"), 5);
+assert_eq!(f.close(), Z_OK);
 ```
+
+For nonempty input, `gzwrite` returns zero on error. Check the byte count
+and consult `gzerror` before closing if a write is incomplete.
+`--safe-handle gzwrite` applies only to the method on a live handle.
+The library-level `gzwrite_rs` accepts a raw handle and remains unsafe.
+
+`Drop` attempts cleanup once and discards the status. `close(self)` returns
+the cleanup result and consumes the owner even on failure. For APIs that
+require a retry, use `into_raw()` and manage release yourself. A failed
+`sqlite3_open_rs` attempts to close any handle returned on the error path.
+
+Slices sharing a length must have equal lengths. A mismatch or a length
+outside the C parameter's range panics before the call. Invalid parameter
+annotations produce warnings and skip the affected wrapper.
 
 `str?` makes strings nullable (`Option<&CStr>`). `out=` of an `--owned`
 handle type returns the handle's RAII wrapper. `safe` makes the wrapper
@@ -203,29 +260,41 @@ let ok = unsafe { h.spell_const_char_ptr_int_ptr_char_ptr_ptr(word.as_ptr(), nul
 Classes that are not trivially copyable keep their size but not their
 fields, and are never passed by value. Virtual functions are not bound.
 
-From a `build.rs`, use `dlsym::codegen::Builder` (see the
-[`codegen` docs](https://docs.rs/dlsym/latest/dlsym/codegen/)).
-
 ## Static, libc-free binaries (fullrust)
 
-On the [fullrust](https://github.com/KarpelesLab/fullrust) target
-(`x86_64-unknown-linux-fullrust`), which builds Rust programs with no libc and
-no dynamic loader, dlsym depends on [dldota](https://crates.io/crates/dldota)
-and loads libraries through the system's own `ld.so`, booted on first use. The
-same code works unchanged; function symbols resolve to trampolines that switch
-to the system libc's thread pointer around each call. Host callbacks passed to
-foreign code must be wrapped with `dlsym::os::fullrust::context()?.callback(..)`,
-function pointers that foreign code returns at run time (`vkGetInstanceProcAddr`,
-`eglGetProcAddress`, vtables) go through `Library::wrap` (a no-op elsewhere),
-and `AddressInfo` and `Library::path` are unavailable. See
-[`src/os/fullrust.rs`](src/os/fullrust.rs) (docs.rs does not build that target).
+On [fullrust](https://github.com/KarpelesLab/fullrust)
+(`x86_64-unknown-linux-fullrust`), the Rust executable is static. It has
+no linked libc, ELF interpreter or shared-library dependency. Its Cargo
+dependencies here are `oscall` and [`dldota`](https://crates.io/crates/dldota).
+On first use, `dldota` starts the system loader. Loading shared libraries
+still requires a compatible loader and their runtime dependencies, which
+can include glibc or musl.
+
+Function symbols resolve to trampolines that switch the thread pointer
+around each call. Wrap host callbacks with
+`dlsym::os::fullrust::context()?.callback(..)` and keep the returned guard
+alive while foreign code can call back. Use `Library::wrap` on function
+pointers returned at run time, such as those from `vkGetInstanceProcAddr`.
+`AddressInfo` and `Library::path` are unavailable. See the
+[fullrust module](src/os/fullrust.rs).
+
+`dlsym-gen --target x86_64-unknown-linux-fullrust` parses the x86-64 Linux
+C ABI and emits a fullrust target guard. Supply the headers and sysroot of
+the runtime that provides the foreign library.
+
+## Testing
+
+Run `cargo test --all-features` with libclang and C and C++ compilers
+installed. Set `DLSYM_REQUIRE_E2E=1` to require the generator fixtures.
+With dependencies cached, `cargo test --offline --all-features` keeps
+the nested fixture builds offline too.
 
 ## Compared to libloading
 
 |                                      | libloading | dlsym |
 |--------------------------------------|:----------:|:-----:|
 | Symbols borrow their library         | ✓          | ✓     |
-| Raw pointer copyable out of a symbol | via `*sym` | only `unsafe` |
+| Extract typed function pointer       | via `*sym` | only `unsafe` |
 | `'static` symbols without transmute  |            | `ArcSymbol`, `leak` |
 | Symbol type checked to be a pointer  |            | ✓     |
 | Whole-API structs (`library!`)       |            | ✓     |
