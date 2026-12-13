@@ -5,8 +5,8 @@ use std::fmt::Write;
 use super::Emitter;
 
 impl Emitter<'_> {
-    pub(super) fn target_guard(&mut self, triple: &str) {
-        let cfg = target_cfg(triple);
+    pub(super) fn target_guard(&mut self, triple: &str, pointer_width: Option<u32>) {
+        let cfg = target_cfg(triple, pointer_width);
         if cfg.is_empty() {
             self.warn(format!("cannot check target `{triple}` at compile time"));
             return;
@@ -24,7 +24,7 @@ impl Emitter<'_> {
 // Clang canonicalizes Rust triples, including OS versions (e.g.
 // arm64-apple-macosx14.0.0) and MSVC toolchain versions. Only emit values
 // recognized by Rust's check-cfg, leaving unusual triples to layout checks.
-fn target_cfg(triple: &str) -> Vec<String> {
+fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String> {
     let mut cfg = Vec::new();
     let arch = triple.split('-').next().unwrap_or_default();
     let machine = match arch {
@@ -47,10 +47,11 @@ fn target_cfg(triple: &str) -> Vec<String> {
         "loongarch64" => Some(("loongarch64", 64, "little")),
         _ => None,
     };
-    if let Some((arch, mut width, endian)) = machine {
-        if triple.ends_with("x32") || triple.ends_with("ilp32") {
-            width = 32;
-        }
+    if let Some((arch, width, endian)) = machine {
+        // Some Clang versions accept an ILP32 spelling but still use a
+        // 64-bit data model. Guard the ABI that Clang actually parsed.
+        let ilp32 = triple.ends_with("x32") || triple.ends_with("ilp32");
+        let width = pointer_width.unwrap_or(if ilp32 { 32 } else { width });
         cfg.push(format!("target_arch = {arch:?}"));
         cfg.push(format!("target_pointer_width = \"{width}\""));
         cfg.push(format!("target_endian = {endian:?}"));
@@ -60,6 +61,8 @@ fn target_cfg(triple: &str) -> Vec<String> {
         Some("android")
     } else if has("darwin") || has("macos") {
         Some("macos")
+    } else if has("xros") || has("visionos") {
+        Some("visionos")
     } else {
         [
             "windows",
@@ -80,9 +83,25 @@ fn target_cfg(triple: &str) -> Vec<String> {
     if let Some(os) = os {
         cfg.push(format!("target_os = {os:?}"));
         if matches!(os, "linux" | "windows")
-            && let Some(env) = ["msvc", "musl", "gnu"].into_iter().find(|e| has(e))
+            && let Some(env) = ["msvc", "musl", "gnu", "uclibc"]
+                .into_iter()
+                .find(|e| has(e))
         {
             cfg.push(format!("target_env = {env:?}"));
+        }
+        if matches!(os, "ios" | "watchos" | "tvos" | "visionos") {
+            let abi = if has("sim") {
+                "sim"
+            } else if has("macabi") {
+                "macabi"
+            } else {
+                ""
+            };
+            cfg.push(format!("target_abi = {abi:?}"));
+        } else if matches!(machine, Some(("arm", ..)))
+            && let Some(abi) = ["eabihf", "eabi"].into_iter().find(|a| triple.ends_with(a))
+        {
+            cfg.push(format!("target_abi = {abi:?}"));
         }
     }
     cfg
@@ -123,8 +142,25 @@ mod tests {
                 .filter(|(_, value)| !value.is_empty())
                 .map(|(key, value)| format!("target_{key} = {value:?}"))
                 .collect();
-            assert_eq!(target_cfg(triple), expected);
+            assert_eq!(target_cfg(triple, None), expected);
         }
-        assert!(target_cfg("unknown-unknown-unknown").is_empty());
+        assert!(target_cfg("unknown-unknown-unknown", None).is_empty());
+        assert!(
+            target_cfg("aarch64-unknown-linux-gnu_ilp32", Some(64))
+                .contains(&"target_pointer_width = \"64\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn targets_can_differ_only_by_abi() {
+        for (triple, abi) in [
+            ("arm64-apple-ios7.0.0-simulator", "sim"),
+            ("arm64-apple-ios13.1.0-macabi", "macabi"),
+            ("arm64-apple-ios7.0.0", ""),
+            ("armv7-unknown-linux-gnueabihf", "eabihf"),
+            ("armv7-unknown-linux-gnueabi", "eabi"),
+        ] {
+            assert!(target_cfg(triple, None).contains(&format!("target_abi = {abi:?}")));
+        }
     }
 }

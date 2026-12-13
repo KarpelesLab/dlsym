@@ -23,6 +23,9 @@ pub struct Options {
     /// Target triple for compile-time checks of recognized properties.
     /// [`super::Builder`] sets this when a target was selected explicitly.
     pub target: Option<String>,
+    /// Pointer width in bits reported by Clang for [`target`](Self::target).
+    /// Overrides the width implied by the triple when available.
+    pub target_pointer_width: Option<u32>,
     /// Library file names to try, in order, in the generated `open_default`
     /// (e.g. `libz.so.1`, `libz.1.dylib`, `zlib1.dll`). When empty, no
     /// `open_default` is generated.
@@ -58,6 +61,7 @@ impl Default for Options {
         Self {
             struct_name: "Bindings".into(),
             target: None,
+            target_pointer_width: None,
             library_names: Vec::new(),
             optional: Vec::new(),
             safe: Vec::new(),
@@ -166,7 +170,7 @@ pub fn emit_with_warnings(header: &Header, opts: &Options) -> (String, Vec<Strin
         );
     }
     if let Some(triple) = &opts.target {
-        e.target_guard(triple);
+        e.target_guard(triple, opts.target_pointer_width);
     }
 
     let mut functions = Vec::new();

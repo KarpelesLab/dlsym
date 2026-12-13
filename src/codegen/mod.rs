@@ -277,6 +277,7 @@ impl parse::Parsed {
         ));
         if self.explicit_target {
             emit.target = self.target;
+            emit.target_pointer_width = self.pointer_width;
         }
         let (code, warnings) = emit::emit_with_warnings(&self.header, &emit);
         self.warnings.extend(warnings);
