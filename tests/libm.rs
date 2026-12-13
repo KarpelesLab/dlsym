@@ -107,7 +107,8 @@ fn library_macro() {
 
 #[test]
 fn library_macro_reports_missing_symbols() {
-    let err = Broken::load(libm()).err().unwrap();
+    // SAFETY: the only declared symbol is deliberately absent.
+    let err = unsafe { Broken::load(libm()) }.err().unwrap();
     assert!(matches!(err, Error::SymbolNotFound { .. }), "{err:?}");
 }
 

@@ -1,7 +1,7 @@
 //! The `library!` macro.
 #![allow(missing_docs, clippy::multiple_unsafe_ops_per_block)]
 
-use std::ffi::{CStr, c_char, c_int, c_long};
+use std::ffi::{CStr, c_char, c_int};
 
 use dlsym::{Bindings, Error, Library};
 
@@ -9,8 +9,12 @@ dlsym::library! {
     /// Bindings exercising every kind of item.
     pub struct LibC {
         unsafe extern "C" {
-            /// Absolute value.
-            pub safe fn labs(x: c_long) -> c_long;
+            /// Safe to call from any thread.
+            #[cfg(not(windows))]
+            pub safe fn getpid() -> c_int;
+            #[cfg(windows)]
+            #[link_name = "_getpid"]
+            pub safe fn getpid() -> c_int;
             pub fn strlen(s: *const c_char) -> usize;
             pub unsafe fn strcmp(a: *const c_char, b: *const c_char,) -> c_int;
             pub fn sprintf(buf: *mut c_char, fmt: *const c_char, ...) -> c_int;
@@ -19,7 +23,7 @@ dlsym::library! {
             #[optional]
             pub fn dlsym_definitely_missing(x: c_int) -> c_int;
             #[optional]
-            pub safe fn abs(x: c_int) -> c_int;
+            pub fn abs(x: c_int) -> c_int;
             #[optional]
             pub fn dlsym_missing_variadic(x: c_int, ...);
             #[optional]
@@ -58,13 +62,14 @@ fn libc() -> LibC {
     // SAFETY: msvcrt is a system library.
     #[cfg(windows)]
     let lib = unsafe { Library::open("msvcrt.dll") }.unwrap();
-    LibC::load(lib).unwrap()
+    // SAFETY: the platform C runtime matches these declarations.
+    unsafe { LibC::load(lib) }.unwrap()
 }
 
 #[test]
 fn functions() {
     let c = libc();
-    assert_eq!(c.labs(-7), 7);
+    assert_eq!(c.getpid() as u32, std::process::id());
     // SAFETY: valid C strings.
     unsafe {
         assert_eq!(c.strlen(c"hello".as_ptr()), 5);
@@ -97,7 +102,8 @@ fn optional() {
     let c = libc();
     // SAFETY: never actually called.
     assert_eq!(unsafe { c.dlsym_definitely_missing(1) }, None);
-    assert_eq!(c.abs(-3), Some(3));
+    // SAFETY: the absolute value of -3 is representable.
+    assert_eq!(unsafe { c.abs(-3) }, Some(3));
     assert!(c.dlsym_missing_variadic().is_none());
     // SAFETY: missing, so never dereferenced.
     assert!(unsafe { c.dlsym_missing_static() }.is_none());
@@ -126,7 +132,8 @@ fn mutually_exclusive_declarations_share_a_rust_name() {
             }
         }
     }
-    let bindings = Conditional::load(libc_library()).unwrap();
+    // SAFETY: the enabled aliases both match C abs.
+    let bindings = unsafe { Conditional::load(libc_library()) }.unwrap();
     // SAFETY: both enabled declarations are abs with a representable result.
     unsafe {
         assert_eq!(bindings.first(-5), Some(5));
@@ -137,7 +144,8 @@ fn mutually_exclusive_declarations_share_a_rust_name() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn statics() {
-    let g = Glibc::load(Library::this().unwrap()).unwrap();
+    // SAFETY: the glibc globals are process-wide and stable in this test.
+    let g = unsafe { Glibc::load(Library::this().unwrap()) }.unwrap();
     // SAFETY: glibc sets it before `main` and never changes it.
     let name = unsafe { CStr::from_ptr(*g.program_invocation_name()) };
     assert!(!name.to_bytes().is_empty());
@@ -156,7 +164,8 @@ fn missing_required_symbol() {
             }
         }
     }
-    let err = Missing::load(libc_library()).unwrap_err();
+    // SAFETY: the only declared symbol is absent.
+    let err = unsafe { Missing::load(libc_library()) }.unwrap_err();
     match err {
         Error::SymbolNotFound { name, .. } => {
             assert_eq!(name.as_c_str(), c"dlsym_definitely_missing")
@@ -167,7 +176,8 @@ fn missing_required_symbol() {
 
 #[test]
 fn empty_and_debug() {
-    let e = Empty::load(libc_library()).unwrap();
+    // SAFETY: there are no declared symbols.
+    let e = unsafe { Empty::load(libc_library()) }.unwrap();
     assert!(format!("{e:?}").starts_with("Empty { library: Library"));
     let _ = e.library();
 }

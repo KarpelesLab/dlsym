@@ -4,7 +4,7 @@
 
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
-use std::ffi::{CStr, c_char, c_int, c_long};
+use std::ffi::{CStr, c_char, c_int};
 
 use dlsym::{Bindings, Library};
 
@@ -12,8 +12,12 @@ dlsym::library! {
     /// A few functions from the C library.
     pub struct LibC {
         unsafe extern "C" {
-            /// Safe to call with any argument, so no `unsafe` needed.
-            pub safe fn labs(x: c_long) -> c_long;
+            /// Safe to call from any thread.
+            #[cfg(not(windows))]
+            pub safe fn getpid() -> c_int;
+            #[cfg(windows)]
+            #[link_name = "_getpid"]
+            pub safe fn getpid() -> c_int;
             pub fn strlen(s: *const c_char) -> usize;
             pub fn atoi(s: *const c_char) -> c_int;
             pub fn sprintf(buf: *mut c_char, fmt: *const c_char, ...) -> c_int;
@@ -31,9 +35,10 @@ fn main() -> dlsym::Result<()> {
     #[cfg(windows)]
     let lib = unsafe { Library::open("msvcrt.dll") }?;
     // Resolves every symbol now; a missing non-optional one is an error.
-    let libc = LibC::load(lib)?;
+    // SAFETY: the platform C runtime matches these declarations.
+    let libc = unsafe { LibC::load(lib) }?;
 
-    println!("labs(-42) = {}", libc.labs(-42));
+    println!("getpid() = {}", libc.getpid());
     // SAFETY: valid C strings.
     unsafe {
         println!("strlen(\"dlsym\") = {}", libc.strlen(c"dlsym".as_ptr()));

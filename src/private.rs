@@ -32,10 +32,13 @@ pub fn resolve(lib: &Library, name: &CStr, optional: bool, function: bool) -> Re
 }
 
 /// Wraps an address resolved by `owner` into a [`Symbol`] borrowing `owner`.
-pub fn symbol<O: ?Sized, F: SymbolType>(_owner: &O, addr: *mut c_void) -> Symbol<'_, F> {
-    // `load` never stores null for a non-optional symbol, and optional ones
-    // are checked by the caller.
-    Symbol::new(F::from_address(addr).expect("dlsym: null symbol"))
+///
+/// # Safety
+///
+/// `addr` must have type `F` and remain valid for the borrow of `owner`.
+pub unsafe fn symbol<O: ?Sized, F: SymbolType>(_owner: &O, addr: *mut c_void) -> Symbol<'_, F> {
+    // SAFETY: the owner and symbol type are guaranteed by the caller.
+    Symbol::new(unsafe { F::from_address(addr) }.expect("dlsym: null symbol"))
 }
 
 /// Returns `(hash, index)` for each of `names`, sorted by hash. Evaluated

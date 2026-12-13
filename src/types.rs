@@ -29,8 +29,12 @@ mod sealed {
 ///
 /// Implementors must be pointer-sized and valid for any non-null address.
 pub unsafe trait SymbolType: Copy + sealed::Sealed {
+    /// # Safety
+    ///
+    /// A non-null address must denote a symbol of this type. Keep its
+    /// provider alive while using the reconstructed pointer.
     #[doc(hidden)]
-    fn from_address(addr: *mut c_void) -> Option<Self>;
+    unsafe fn from_address(addr: *mut c_void) -> Option<Self>;
     #[doc(hidden)]
     fn to_address(self) -> *mut c_void;
     /// Whether this is a function pointer rather than a data pointer.
@@ -60,7 +64,7 @@ pub trait FnPtr: SymbolType {
 
 // SAFETY: thin data pointers are pointer-sized and may hold any address.
 unsafe impl<T> SymbolType for *const T {
-    fn from_address(addr: *mut c_void) -> Option<Self> {
+    unsafe fn from_address(addr: *mut c_void) -> Option<Self> {
         Some(addr.cast_const().cast())
     }
     fn to_address(self) -> *mut c_void {
@@ -72,7 +76,7 @@ impl<T> sealed::Sealed for *const T {}
 
 // SAFETY: see above.
 unsafe impl<T> SymbolType for *mut T {
-    fn from_address(addr: *mut c_void) -> Option<Self> {
+    unsafe fn from_address(addr: *mut c_void) -> Option<Self> {
         Some(addr.cast())
     }
     fn to_address(self) -> *mut c_void {
@@ -89,9 +93,7 @@ macro_rules! impl_symbol_type_fn {
         // SAFETY: function pointers are pointer-sized, and `from_address`
         // rejects null, the one value they cannot hold.
         unsafe impl<R, $($generics),*> SymbolType for $fn_ty {
-            // The address is reinterpreted, never dereferenced.
-            #[allow(clippy::not_unsafe_ptr_arg_deref)]
-            fn from_address(addr: *mut c_void) -> Option<Self> {
+            unsafe fn from_address(addr: *mut c_void) -> Option<Self> {
                 if addr.is_null() {
                     return None;
                 }

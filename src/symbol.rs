@@ -8,7 +8,7 @@ use crate::{FnPtr, Library, SymbolType};
 /// A symbol borrowed from a [`Library`].
 ///
 /// The `'lib` lifetime ties the symbol to its library, so the library cannot
-/// be dropped while the symbol is reachable:
+/// be dropped before the last use of the symbol.
 ///
 /// ```compile_fail,E0505
 /// # use dlsym::Library;
@@ -20,10 +20,15 @@ use crate::{FnPtr, Library, SymbolType};
 /// # }
 /// ```
 ///
-/// Unlike a `Deref<Target = T>` design, the raw pointer is only reachable
-/// through `unsafe` methods ([`with`](Symbol::with),
-/// [`into_inner`](Symbol::into_inner)), so it cannot be copied out and
-/// outlive the library by accident.
+/// [`as_ptr`](Symbol::as_ptr) exposes the untyped address. Extracting a
+/// typed function pointer requires `unsafe`, for example through
+/// [`with`](Symbol::with) or [`into_inner`](Symbol::into_inner).
+///
+/// ```compile_fail,E0133
+/// fn detach<F: dlsym::SymbolType>(s: dlsym::Symbol<'_, F>) -> F {
+///     F::from_address(s.as_ptr()).unwrap()
+/// }
+/// ```
 pub struct Symbol<'lib, T> {
     inner: T,
     _lib: PhantomData<&'lib Library>,
@@ -37,7 +42,8 @@ impl<T: SymbolType> Symbol<'_, T> {
         }
     }
 
-    /// Returns the symbol's address.
+    /// Returns the untyped address. This pointer carries no lifetime and
+    /// does not keep the symbol's provider loaded.
     pub fn as_ptr(&self) -> *mut c_void {
         self.inner.to_address()
     }
@@ -166,7 +172,8 @@ impl<T: SymbolType> ArcSymbol<T> {
         &self.lib
     }
 
-    /// Returns the symbol's address.
+    /// Returns the untyped address. This pointer carries no lifetime and
+    /// does not keep the symbol's provider loaded.
     pub fn as_ptr(&self) -> *mut c_void {
         self.inner.to_address()
     }

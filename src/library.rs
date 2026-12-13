@@ -221,14 +221,16 @@ fn wrap<T: SymbolType>(f: T) -> Result<T> {
         return Ok(f);
     };
     let wrapped = imp::wrap(addr)?;
-    // Wrapping never yields null, which is all a function type rejects.
-    Ok(T::from_address(wrapped).unwrap_or(f))
+    // SAFETY: wrapping preserves the signature and lifetime of `f`.
+    Ok(unsafe { T::from_address(wrapped) }.unwrap_or(f))
 }
 
 /// Turns a raw lookup into a typed symbol or the matching error.
 pub(crate) fn convert<T: SymbolType>(name: Cow<'_, CStr>, lookup: Lookup) -> Result<T> {
     match lookup {
-        Lookup::Found(addr) => T::from_address(addr).ok_or_else(|| Error::NullSymbol {
+        // SAFETY: the caller of get, get_arc or get_versioned guarantees
+        // the symbol type and the result stays tied to the lookup handle.
+        Lookup::Found(addr) => unsafe { T::from_address(addr) }.ok_or_else(|| Error::NullSymbol {
             name: name.into_owned(),
         }),
         #[cfg(target_os = "fullrust")]

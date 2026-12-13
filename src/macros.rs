@@ -4,11 +4,27 @@ use crate::{Library, Result};
 
 /// Structs that bundle a [`Library`] with symbols resolved from it.
 ///
-/// Implemented by the [`library!`](crate::library) macro. Because the struct
-/// owns the library, the symbols it stores can never dangle.
+/// Implemented by the [`library!`](crate::library) macro. The struct owns
+/// the library handle used to look up its symbols.
 pub trait Bindings: Sized {
     /// Resolves every symbol from an already loaded library.
-    fn load(library: Library) -> Result<Self>;
+    ///
+    /// # Safety
+    ///
+    /// The selected library version must implement the declared ABI and
+    /// contracts of every resolved item, including optional items. Names
+    /// alone cannot establish this. Safe methods must be valid for all
+    /// inputs and concurrent uses their Rust signatures allow. Statics
+    /// must have stable, non-thread-local addresses and support the access
+    /// declared by the binding. Keep each provider loaded as required by
+    /// [`Library::get`], including when using [`Library::this`].
+    ///
+    /// ```compile_fail,E0133
+    /// fn bind<B: dlsym::Bindings>(lib: dlsym::Library) -> dlsym::Result<B> {
+    ///     B::load(lib)
+    /// }
+    /// ```
+    unsafe fn load(library: Library) -> Result<Self>;
 
     /// Returns the underlying library.
     fn library(&self) -> &Library;
@@ -20,10 +36,12 @@ pub trait Bindings: Sized {
     ///
     /// # Safety
     ///
-    /// Same as [`Library::open`].
+    /// The library must meet the requirements of [`Library::open`] and [`Self::load`].
     unsafe fn open(path: impl AsRef<OsStr>) -> Result<Self> {
         // SAFETY: forwarded to the caller.
-        Self::load(unsafe { Library::open(path) }?)
+        let library = unsafe { Library::open(path) }?;
+        // SAFETY: the caller guarantees compatibility with these bindings.
+        unsafe { Self::load(library) }
     }
 
     /// Loads the first library in `candidates` that can be opened (see
@@ -31,14 +49,17 @@ pub trait Bindings: Sized {
     ///
     /// # Safety
     ///
-    /// Same as [`Library::open`], for every candidate.
+    /// Each candidate must meet the requirements of [`Library::open`] and
+    /// [`Self::load`].
     unsafe fn open_first<I>(candidates: I) -> Result<Self>
     where
         I: IntoIterator,
         I::Item: AsRef<OsStr>,
     {
         // SAFETY: forwarded to the caller.
-        Self::load(unsafe { Library::open_first(candidates) }?)
+        let library = unsafe { Library::open_first(candidates) }?;
+        // SAFETY: the caller guarantees compatibility with these bindings.
+        unsafe { Self::load(library) }
     }
 }
 
@@ -49,7 +70,7 @@ pub trait Bindings: Sized {
 /// signature is correct, as with a real `extern` block.
 ///
 /// ```no_run
-/// use std::ffi::{c_char, c_int, c_long};
+/// use std::ffi::{c_char, c_int};
 /// use dlsym::Bindings;
 ///
 /// dlsym::library! {
@@ -57,7 +78,7 @@ pub trait Bindings: Sized {
 ///     pub struct LibC {
 ///         unsafe extern "C" {
 ///             /// `safe` items become safe methods.
-///             pub safe fn labs(x: c_long) -> c_long;
+///             pub safe fn getpid() -> c_int;
 ///             /// Others become `unsafe` methods.
 ///             pub fn strlen(s: *const c_char) -> usize;
 ///             /// Variadic functions are returned as a borrowed [`Symbol`](dlsym::Symbol).
@@ -76,9 +97,9 @@ pub trait Bindings: Sized {
 /// }
 ///
 /// # fn main() -> dlsym::Result<()> {
-/// // SAFETY: libc has no unsound initialisers.
+/// // SAFETY: this glibc version matches these declarations and is safe to load.
 /// let libc = unsafe { LibC::open("libc.so.6") }?;
-/// assert_eq!(libc.labs(-4), 4);
+/// assert_eq!(libc.getpid() as u32, std::process::id());
 /// // SAFETY: the argument is a valid C string.
 /// assert_eq!(unsafe { libc.strlen(c"abc".as_ptr()) }, 3);
 /// // SAFETY: the format string matches the arguments.
@@ -143,7 +164,7 @@ macro_rules! library {
 
         impl $crate::Bindings for $name {
             #[allow(unused_mut, unused_assignments, unused_variables)]
-            fn load(library: $crate::Library) -> $crate::Result<Self> {
+            unsafe fn load(library: $crate::Library) -> $crate::Result<Self> {
                 let mut symbols = [::core::ptr::null_mut(); $name::__DLSYM_COUNT];
                 let mut index = 0usize;
                 $( $crate::__dlsym_block!{load {&library, symbols, index} $abi { $($body)* }} )*
@@ -330,7 +351,9 @@ macro_rules! __dlsym_gen {
         {
             let addr = self.__dlsym_symbols.0
                 [const { $crate::__private::index_of(Self::__DLSYM_NAMES, Self::__DLSYM_ORDER, ::core::stringify!($n)) }];
-            $crate::__dlsym_unwrap!($o addr => $crate::__private::symbol(self, addr))
+            $crate::__dlsym_unwrap!($o addr =>
+                // SAFETY: load checked this slot and its caller guaranteed the ABI.
+                unsafe { $crate::__private::symbol(self, addr) })
         }
     };
     // Function.
