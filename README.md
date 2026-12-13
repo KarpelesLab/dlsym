@@ -122,6 +122,13 @@ dlsym-gen /usr/include/zlib.h --crate zlib-dl -l libz.so.1 -l libz.1.dylib -l zl
 dlsym-gen /usr/include/foo/foo.h -o src/foo.rs --struct Foo -- -I/usr/include/foo
 ```
 
+When updating a generated crate, `--crate` preserves the existing
+`Cargo.toml` and `src/lib.rs`. If a plain `dlsym` dependency is on an
+incompatible release line (for example, `0.1.1` with a `0.2` generator),
+generation stops before replacing the bindings. Update the dependency or
+use a matching generator. Workspace, path and complex version requirements
+produce a warning when the generator cannot verify them.
+
 ```rust
 use zlib_dl::*;
 
@@ -185,7 +192,49 @@ the target. In a build script, watch each path in `Generated::headers`
 and forward `Generated::warnings` to Cargo. See the
 [`Builder` example](src/codegen/mod.rs).
 
+Repeat `--target` to generate one crate for several platforms. For a
+self-contained header, the following command shares the Linux library name
+between GNU and fullrust and overrides it on macOS and Windows.
+
+```sh
+dlsym-gen api.h --crate api-dl -l libapi.so \
+    --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-fullrust \
+    --target aarch64-apple-darwin --target x86_64-pc-windows-msvc \
+    --target-lib aarch64-apple-darwin=libapi.dylib \
+    --target-lib x86_64-pc-windows-msvc=api.dll \
+    --abi-report abi.txt
+```
+
+For each declared triple, `--target-header TRIPLE=PATH` and
+`--target-lib TRIPLE=NAME` replace the common lists. Repeat either option
+to supply multiple entries. Set the SDK with `--target-sysroot TRIPLE=PATH`
+and append Clang flags with `--target-arg TRIPLE=-DFEATURE=1`.
+Build scripts can pass a [`Target`](src/codegen/targets.rs) to
+`Builder::target` for each set of overrides.
+
+The generator shares identical declarations and uses `#[cfg]` for
+differences. It rejects target combinations it cannot distinguish.
+`--abi-report FILE` lists differences in declarations, availability and
+record layouts. Use `--abi-report -` for stderr or `Generated::differences`
+in a build script. The report compares the parsed headers. Verify the ABI
+of the library you load separately.
+
 ### Typed wrappers
+
+Start with a [built-in profile](src/codegen/profile.rs) for SQLite database
+handles, zlib gzip streams or libcurl easy handles.
+
+```sh
+dlsym-gen sqlite3.h -l libsqlite3.so.0 --profile sqlite --crate sqlite-dl
+dlsym-gen zlib.h -l libz.so.1 --profile zlib --crate zlib-dl
+dlsym-gen curl/curl.h -l libcurl.so.4 --profile curl --crate curl-dl
+```
+
+Profiles can be combined with repeated `--profile` or `Builder::profile`
+calls. Explicit `--owned` and `--wrap` annotations replace the defaults for
+the matching handle or function, regardless of option order. Profiles
+leave calls unsafe. Follow the library's initialization, threading and
+cleanup rules, including libcurl global initialization.
 
 Typed wrappers turn C strings, `(pointer, length)` pairs, out-parameters
 and error codes into Rust types. Each annotated function keeps its raw
@@ -241,6 +290,28 @@ is sound for any values of the remaining parameters. `ret=errno` reads
 Long option lists can live in a file, passed as `@zlib.args` (whitespace-
 separated arguments, `"quotes"`, `#` comments).
 
+### Synchronous callbacks
+
+Use `callback=NAME` for a host function pointer that the library calls
+only during the wrapped call. For example, the
+[callback fixture](tests/fixtures/callbacks/callbacks.h) takes two callbacks.
+
+```sh
+dlsym-gen tests/fixtures/callbacks/callbacks.h \
+    --wrap 'apply:callback=first,callback=second' -o callbacks.rs
+```
+
+On fullrust, `apply_rs` keeps a trampoline guard alive for each non-null
+callback until the call returns. Other targets pass the pointers through.
+The wrapper returns an outer `dlsym::Result` for trampoline setup errors
+and always requires `unsafe`, even with `safe` or `--safe-handle`. Ensure
+callbacks cannot unwind across the ABI or run after the call returns.
+For callbacks retained by the library, use the raw method and keep the
+[fullrust guard](#static-libc-free-binaries-fullrust) alive until
+unregistration and completion of all pending calls.
+
+### C++ headers
+
 C++ headers (`--cpp`, automatic for `.hpp`/`.hh`/`.hxx`) work for the parts
 with a C-like ABI: functions and variables in namespaces and public static
 members are bound through the mangled names clang computes for the target
@@ -257,8 +328,21 @@ let ok = unsafe { h.spell_const_char_ptr_int_ptr_char_ptr_ptr(word.as_ptr(), nul
 // `~Hunspell()` runs and the memory is freed here.
 ```
 
-Classes that are not trivially copyable keep their size but not their
-fields, and are never passed by value. Virtual functions are not bound.
+Clang verifies concrete class template specializations before passing
+them by value. They need standard layout, trivial copying and destruction,
+nonempty fields and no bases. Non-POD specializations also require a
+supported Itanium ABI target. Unverified types can still be used through
+pointers and references.
+
+Public virtual methods declared on a class without bases use the primary
+vtable on 64-bit x86-64 and AArch64 Linux, FreeBSD and macOS targets with
+the Itanium C++ ABI. This includes fullrust. A derived object can supply
+a valid base pointer. Raw methods require `unsafe` and return
+`dlsym::Result` because wrapping a function pointer can fail. Typed
+conversions and optional symbol lookup do not apply to virtual calls.
+Inherited or relative vtables, MSVC virtual dispatch, variadic methods
+and more than eleven explicit arguments are unsupported. See the
+[C++ tests](tests/fixtures/cpp) for working examples.
 
 ## Static, libc-free binaries (fullrust)
 

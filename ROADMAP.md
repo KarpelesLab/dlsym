@@ -115,7 +115,13 @@ or gate any new one to the binary.
 - [x] Target-aware character signedness and bitfield accessors up to 128 bits
 - [x] Preserve explicit Win64 and System V x86-64 calling conventions and
       skip unsupported by-value layouts
-- [ ] Generate for several targets and merge them with `#[cfg]`
+- [x] Generate once for several targets, share identical declarations
+      and select differences with `#[cfg]`. Support per-target headers,
+      sysroots, Clang arguments and library names.
+- [x] Report differences in declaration availability, signatures and
+      layouts with `--abi-report` and `Generated::differences`.
+- [x] Check existing generated crates for incompatible runtime release
+      lines before replacing bindings. Warn on unrecognized dependencies.
 
 ### C++
 
@@ -136,10 +142,11 @@ information to generate checked bindings).
       and destructors; classes with both get an RAII wrapper that allocates
       the object, constructs it in place, never moves it, and destroys and
       frees it on drop; methods become wrapper methods
-- [ ] Virtual functions (through the vtable, not the symbol)
-- [ ] Trivially copyable template specializations by value (libclang does
-      not list their implicitly instantiated members, so all non-POD
-      specializations are currently treated as non-trivial)
+- [x] Dispatch public virtual methods through primary vtables on supported
+      64-bit Itanium ABI targets for classes without bases.
+- [x] Instantiate concrete template specializations and verify their
+      layout, copy and destruction properties before passing them by value.
+      See [C++ support and limitations](README.md#c-headers).
 
 ### Safety layer
 
@@ -162,7 +169,10 @@ The step from *bindings* to *safe bindings*:
       (`sqlite3_open_rs` → `Result<Sqlite3Owned, c_int>`)
 - [x] Validate named conversions and shared slice lengths, require a
       cleanup function for owners, and expose cleanup status via `close`
-- [ ] Possibly ship annotation sets for common system libraries
+- [x] Reusable SQLite, zlib and libcurl profiles with explicit overrides
+- [x] Generate fullrust trampoline guards for synchronous host callbacks
+      with `--wrap 'FUNCTION:callback=NAME'`. Retained callbacks still
+      require manual lifetime management.
 
 ### Release
 
