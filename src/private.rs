@@ -156,7 +156,12 @@ pub const fn assert_sync<T: ?Sized + Sync>() {}
 /// Reads a `width`-bit field starting `bit` bits into `storage`, as laid out
 /// by the C compiler for the target's byte order.
 pub fn bitfield_get(storage: &[u8], bit: u64, width: u32) -> u64 {
-    let mut value = 0u64;
+    bitfield_get128(storage, bit, width) as u64
+}
+
+/// Like [`bitfield_get`] for fields with up to 128 bits.
+pub fn bitfield_get128(storage: &[u8], bit: u64, width: u32) -> u128 {
+    let mut value = 0u128;
     for i in 0..u64::from(width) {
         let b = bit + i;
         if storage[(b / 8) as usize] & bit_mask(b) != 0 {
@@ -169,6 +174,11 @@ pub fn bitfield_get(storage: &[u8], bit: u64, width: u32) -> u64 {
 /// Writes the low `width` bits of `value` into a bitfield; see
 /// [`bitfield_get`].
 pub fn bitfield_set(storage: &mut [u8], bit: u64, width: u32, value: u64) {
+    bitfield_set128(storage, bit, width, value.into())
+}
+
+/// Like [`bitfield_set`] for fields with up to 128 bits.
+pub fn bitfield_set128(storage: &mut [u8], bit: u64, width: u32, value: u128) {
     for i in 0..u64::from(width) {
         let b = bit + i;
         let byte = &mut storage[(b / 8) as usize];
@@ -177,6 +187,18 @@ pub fn bitfield_set(storage: &mut [u8], bit: u64, width: u32, value: u64) {
         } else {
             *byte &= !bit_mask(b);
         }
+    }
+}
+
+#[test]
+fn wide_bitfields_preserve_their_neighbors() {
+    let mut bytes = [0xff; 17];
+    for width in [65, 100, 128] {
+        let value = (1u128 << (width - 1)) | 37;
+        bitfield_set128(&mut bytes, 3, width, value);
+        assert_eq!(bitfield_get128(&bytes, 3, width), value);
+        assert_eq!(bitfield_get(&bytes, 0, 3), 7);
+        assert_eq!(bitfield_get(&bytes, 131, 5), 31);
     }
 }
 
