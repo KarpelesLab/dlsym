@@ -13,6 +13,9 @@ use std::process::Command;
 
 use dlsym::codegen::{Builder, parse};
 
+#[path = "fixtures/callbacks/mod.rs"]
+mod callbacks;
+
 fn skip(why: &str) {
     if std::env::var("DLSYM_REQUIRE_E2E").is_ok_and(|v| !v.is_empty() && v != "0") {
         panic!("end-to-end test required but {why}");

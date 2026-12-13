@@ -182,7 +182,9 @@ impl<F: Copy> Callback<F> {
     ///
     /// # Safety
     ///
-    /// `F` must be an `extern "C"` function pointer type.
+    /// `F` must be an `unsafe extern "C"` function pointer type. Pass the
+    /// pointer from [`Self::get`] only to foreign code that stops using it
+    /// before the guard is dropped.
     #[inline]
     pub unsafe fn new(inner: Option<F>) -> Result<Self> {
         #[cfg(target_os = "fullrust")]
