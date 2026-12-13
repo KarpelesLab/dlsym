@@ -16,6 +16,19 @@ struct point {
     int32_t x, y;
 };
 
+// Only the declarations mention these concrete specializations. The
+// generator must instantiate the field types and determine their layouts.
+template<class T> struct Pair { T x, y; };
+CPP_API Pair<int> swap_pair(Pair<int> p) noexcept;
+
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+template<class T> struct Value {
+    T data;
+    explicit Value(T x) : data(x) {}
+};
+CPP_API Value<double> doubled(Value<double> input) noexcept;
+#endif
+
 enum class shape { circle = 1, square = 4 };
 enum unit { mm, cm };
 

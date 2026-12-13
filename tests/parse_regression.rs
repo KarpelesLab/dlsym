@@ -397,3 +397,62 @@ fn fullrust_uses_linux_headers_and_guards_the_rust_os() {
     opts.clang_args.push("-m32".into());
     assert!(parse::parse(&opts).is_err());
 }
+
+#[test]
+fn cpp_templates_require_concrete_trivially_copyable_fields() {
+    use dlsym::codegen::ir::{Item, Type};
+    let mut opts = header(
+        "templates.hpp",
+        r#"
+        namespace api {
+        template<class T> struct Value { T data; explicit Value(T x) : data(x) {} };
+        template<class T> struct Pair { T left, right; };
+        template<class T> struct Resource { T data; ~Resource(); };
+        template<class T> struct Empty {};
+        struct Base {};
+        template<class T> struct Derived : Base { T data; };
+        Value<float> scale(Value<float> v);
+        Pair<Value<int>> nested(Pair<Value<int>> v);
+        void copy(Resource<int> value);
+        void inspect(const Resource<int>& value);
+        void derived(Derived<int> value);
+        void empty(Empty<int> value);
+        void unsupported(Pair<long double> value);
+        }
+    "#,
+    );
+    opts.target = Some("x86_64-unknown-linux-gnu".into());
+    opts.clang_args.push("-nostdinc".into());
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    let mut funcs = vec![];
+    let mut field = false;
+    for item in &parsed.header.items {
+        match item {
+            Item::Function(f) => funcs.push(f.name.as_str()),
+            Item::Record(r) if r.name == "api_Value_float" => {
+                let body = r.body.as_ref().unwrap();
+                assert_eq!((body.size, body.align), (4, 4));
+                assert_eq!(body.fields.len(), 1);
+                assert_eq!(body.fields[0].ty, Type::Float);
+                field = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(field);
+    assert_eq!(
+        funcs,
+        ["api_scale", "api_nested", "api_inspect"],
+        "{:?}",
+        parsed.warnings
+    );
+    for skipped in ["api_copy", "api_derived", "api_empty", "api_unsupported"] {
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains(skipped)),
+            "{:?}",
+            parsed.warnings
+        );
+    }
+}

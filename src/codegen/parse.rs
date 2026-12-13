@@ -16,8 +16,15 @@
 //! `ns_f`), overloads get a suffix from their parameter types, and symbols
 //! are looked up by their mangled names as clang computes them for the
 //! target. Functions not declared `noexcept` use the `C-unwind` ABI.
+//!
+//! For class template specializations used by value, the parser asks Clang
+//! to instantiate the actual type and verify standard layout, trivial copy
+//! construction and destruction. It needs concrete, nonempty fields and no
+//! base classes. Non-POD specializations additionally require a supported
+//! Itanium C++ target. An unverified specialization can still be used by
+//! pointer or reference.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +33,8 @@ use super::ir::{
     Abi, Const, ConstValue, Enum, Field, Function, Header, Item, MacroArg, MacroFn, Member,
     MemberKind, Param, Record, RecordBody, RecordKind, Type, Typedef, Var, Variant,
 };
+
+mod templates;
 
 /// Options for [`parse`].
 #[derive(Debug, Clone, Default)]
@@ -158,7 +167,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
         })
         .unwrap_or(cpp);
 
-    let tu = Tu::parse(
+    let mut tu = Tu::parse(
         lib,
         UMBRELLA,
         &args,
@@ -207,13 +216,28 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
         ) || arg.starts_with("--target=")
             || arg.starts_with("-target=")
     });
-    let mut ctx = Ctx::new(&tu, opts, inputs, cpp, target.as_deref());
+    let mut probes = templates::Probes::default();
+    let (mut ctx, headers, macros) = loop {
+        let mut ctx = Ctx::new(&tu, opts, inputs.clone(), cpp, target.as_deref());
+        let top = ctx.top_level();
+        let headers = ctx.select_files(&top);
+        probes.read(&top, &mut ctx);
+        ctx.collect_names(&top);
+        let macros = ctx.roots(&top);
+        ctx.finish_records();
+        if let Some(source) = probes.extend(&umbrella, &mut ctx) {
+            match Tu::parse(lib, UMBRELLA, &args, &[(UMBRELLA.into(), source)], true) {
+                Ok(instantiated) => {
+                    tu = instantiated;
+                    continue;
+                }
+                Err(e) => ctx.warn(format!("could not instantiate C++ templates: {e}")),
+            }
+        }
+        break (ctx, headers, macros);
+    };
+    warnings.append(&mut ctx.warnings);
     ctx.warnings = warnings;
-    let top = ctx.top_level();
-    let headers = ctx.select_files(&top);
-    ctx.collect_names(&top);
-    let macros = ctx.roots(&top);
-    ctx.finish_records();
     ctx.name_overloads();
     let mut consts = evaluate_macros(lib, &args, &umbrella, &macros, &mut ctx);
     consts.extend(ctx.macro_fns(&consts));
@@ -337,6 +361,7 @@ struct Ctx<'tu, 'o> {
     cpp: bool,
     x86_64: bool,
     apple: bool,
+    itanium: bool,
     selected: HashSet<String>,
     /// File stems of the input headers (`pcap` for `pcap.h`).
     input_stems: Vec<String>,
@@ -362,6 +387,8 @@ struct Ctx<'tu, 'o> {
     /// Whether each C++ record (by USR) can be passed by value like a C
     /// struct.
     trivial: HashMap<String, bool>,
+    /// Concrete template specializations requested by value, keyed by USR.
+    template_requests: BTreeMap<String, String>,
     fn_macros: Vec<Cursor<'tu>>,
     value_names: HashSet<String>,
     warnings: Vec<String>,
@@ -382,6 +409,16 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             cpp,
             x86_64: target.map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64-")),
             apple: target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")),
+            itanium: target.is_some_and(|t| {
+                matches!(t.split('-').next(), Some("x86_64" | "aarch64" | "arm64"))
+                    && (t == FULLRUST
+                        || t.split('-').any(|part| {
+                            part == "linux"
+                                || part.starts_with("darwin")
+                                || part.starts_with("macos")
+                                || part.starts_with("freebsd")
+                        }))
+            }),
             selected: inputs,
             input_stems: opts
                 .headers
@@ -407,6 +444,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             funcs: Vec::new(),
             func_names: HashSet::new(),
             trivial: HashMap::new(),
+            template_requests: BTreeMap::new(),
             fn_macros: Vec::new(),
             value_names: HashSet::new(),
             warnings: Vec::new(),
@@ -951,16 +989,21 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
     /// a class with no base classes, virtual functions, user-declared
     /// destructor or copy/move constructor, recursively through its fields.
     /// Other types are passed by hidden reference in C++ ABIs.
-    /// Conservative: an explicitly defaulted destructor counts as
-    /// non-trivial, and so does any non-POD template specialization (whose
-    /// implicitly instantiated members libclang does not list).
+    /// An explicitly defaulted destructor conservatively counts as
+    /// non-trivial. Templates use Clang's type-trait results instead.
     fn is_trivial(&mut self, decl: Cursor<'tu>) -> bool {
         let ty = decl.cursor_type();
+        if self.cpp && ty.spelling().contains('<') {
+            let usr = decl.canonical().usr();
+            if let Some(&ok) = self.trivial.get(&usr) {
+                return ok;
+            }
+            self.template_requests
+                .insert(usr, ty.canonical().spelling());
+            return false;
+        }
         if ty.is_pod() {
             return true;
-        }
-        if ty.spelling().contains('<') {
-            return false;
         }
         let Some(def) = decl.definition() else {
             return true;
@@ -1247,7 +1290,26 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         let (size, align) = (ty.size()?, ty.align()?);
         let mut fields = Vec::new();
         let mut anon = 0;
-        for c in def.children() {
+        let children = if self.cpp && ty.spelling().contains('<') {
+            let concrete = ty.fields().unwrap_or_default();
+            if concrete.is_empty()
+                || concrete.iter().any(|f| {
+                    f.spelling().is_empty()
+                        || f.field_offset_bits().is_none()
+                        || f.cursor_type().size().is_none()
+                        || f.cursor_type().align().is_none()
+                })
+            {
+                self.warn(format!(
+                    "`{parent}` is opaque: cannot verify concrete template fields"
+                ));
+                return None;
+            }
+            concrete
+        } else {
+            def.children()
+        };
+        for c in children {
             match c.kind() {
                 clang::FIELD_DECL => {
                     let raw = c.spelling();

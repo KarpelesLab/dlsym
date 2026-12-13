@@ -25,6 +25,13 @@ fn main() {
     unsafe {
         assert_eq!(c.geo_add_int_int(2, 3), 5);
         assert_eq!(c.geo_add_double_double(1.0, 2.0), 3.5);
+        let swapped = c.geo_swap_pair(geo_Pair_int { x: 11, y: -17 });
+        assert_eq!((swapped.x, swapped.y), (-17, 11));
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        assert_eq!(c.geo_doubled(geo_Value_double { data: 2.75 }).data, 5.5);
         let p = c.geo_translate(geo_point { x: 1, y: 2 }, &geo_point { x: 10, y: 20 });
         assert_eq!((p.x, p.y), (11, 22));
         assert_eq!(c.geo_sides(geo_shape_square), 4);

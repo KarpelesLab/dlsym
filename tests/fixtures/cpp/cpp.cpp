@@ -2,6 +2,11 @@
 
 namespace geo {
 
+Pair<int> swap_pair(Pair<int> p) noexcept { return {p.y, p.x}; }
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+Value<double> doubled(Value<double> input) noexcept { return Value<double>(input.data * 2); }
+#endif
+
 int add(int a, int b) noexcept { return a + b; }
 double add(double a, double b) noexcept { return a + b + 0.5; }
 point translate(point p, const point &by) noexcept { return {p.x + by.x, p.y + by.y}; }

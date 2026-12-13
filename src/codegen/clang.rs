@@ -20,6 +20,7 @@ pub(crate) type CXDiagnostic = *mut c_void;
 pub(crate) type CXFile = *mut c_void;
 pub(crate) type CXEvalResult = *mut c_void;
 pub(crate) type CXVisitor = unsafe extern "C" fn(CXCursor, CXCursor, *mut c_void) -> c_int;
+type CXFieldVisitor = unsafe extern "C" fn(CXCursor, *mut c_void) -> c_int;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -110,6 +111,10 @@ crate::library! {
             #[optional]
             fn clang_TargetInfo_dispose(info: *mut c_void);
             fn clang_visitChildren(parent: CXCursor, visitor: CXVisitor, data: *mut c_void) -> c_uint;
+            #[optional]
+            fn clang_Type_visitFields(ty: CXType, visitor: CXFieldVisitor, data: *mut c_void) -> c_uint;
+            #[optional]
+            fn clang_getSpecializedCursorTemplate(cursor: CXCursor) -> CXCursor;
             fn clang_getCString(s: CXString) -> *const c_char;
             fn clang_disposeString(s: CXString);
             fn clang_getClangVersion() -> CXString;
@@ -305,9 +310,18 @@ unsafe extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: *mut c_voi
     CHILD_VISIT_CONTINUE
 }
 
+unsafe extern "C" fn visit_field(cursor: CXCursor, data: *mut c_void) -> c_int {
+    // SAFETY: Type::fields passes an exclusively borrowed Vec<CXCursor>
+    // throughout the synchronous call to clang_Type_visitFields.
+    unsafe { (*data.cast::<Vec<CXCursor>>()).push(cursor) };
+    1 // CXVisit_Continue
+}
+
 // Like libclang, the callback must stay live across translation units.
 #[cfg(target_os = "fullrust")]
 static VISITOR: OnceLock<dldota::Callback<'static, CXVisitor>> = OnceLock::new();
+#[cfg(target_os = "fullrust")]
+static FIELD_VISITOR: OnceLock<dldota::Callback<'static, CXFieldVisitor>> = OnceLock::new();
 
 /// The process-wide libclang, loaded on first use and never unloaded.
 ///
@@ -331,6 +345,10 @@ pub(crate) fn load(explicit: Option<&Path>) -> Result<&'static LibClang, String>
         // restores the host thread pointer before touching the Rust Vec.
         let callback = unsafe { ctx.callback(visit as CXVisitor) }.map_err(|e| e.to_string())?;
         VISITOR.get_or_init(|| callback);
+        // SAFETY: the field visitor also runs in the host's Rust context.
+        let fields =
+            unsafe { ctx.callback(visit_field as CXFieldVisitor) }.map_err(|e| e.to_string())?;
+        FIELD_VISITOR.get_or_init(|| fields);
     }
     Ok(LIBCLANG.get_or_init(|| lib))
 }
@@ -755,6 +773,13 @@ impl<'tu> Cursor<'tu> {
         self.ty(unsafe { self.lib.clang_getCursorType(self.raw) })
     }
 
+    /// Primary or partial template instantiated by this specialization.
+    pub(crate) fn specialized_template(self) -> Option<Self> {
+        // SAFETY: see `kind`.
+        let c = self.wrap(unsafe { self.lib.clang_getSpecializedCursorTemplate(self.raw) }?);
+        (!c.is_null()).then_some(c)
+    }
+
     pub(crate) fn result_type(self) -> Type<'tu> {
         // SAFETY: see `kind`.
         self.ty(unsafe { self.lib.clang_getCursorResultType(self.raw) })
@@ -1062,6 +1087,31 @@ impl<'tu> Type<'tu> {
     pub(crate) fn is_pod(self) -> bool {
         // SAFETY: see `spelling`.
         unsafe { self.lib.clang_isPODType(self.raw) != 0 }
+    }
+
+    /// Concrete fields, including those of implicit template instantiations
+    /// for which clang_visitChildren produces no declarations.
+    pub(crate) fn fields(self) -> Option<Vec<Cursor<'tu>>> {
+        #[cfg(target_os = "fullrust")]
+        let visit_field = **FIELD_VISITOR
+            .get()
+            .expect("field visitor initialized with libclang");
+        let mut raw = Vec::<CXCursor>::new();
+        // SAFETY: the type belongs to this TU. libclang calls the visitor
+        // synchronously and does not retain the pointer to the Vec.
+        unsafe {
+            self.lib
+                .clang_Type_visitFields(self.raw, visit_field, (&raw mut raw).cast())?;
+        }
+        Some(
+            raw.into_iter()
+                .map(|raw| Cursor {
+                    lib: self.lib,
+                    raw,
+                    _tu: PhantomData,
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn pointee(self) -> Self {
