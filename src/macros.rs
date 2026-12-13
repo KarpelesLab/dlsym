@@ -185,8 +185,9 @@ macro_rules! __dlsym_block {
         $(( $($args:tt)* ))? $(-> $ret:ty)? $(: $sty:ty)? ;
     )* }) => {
         $(
-            $names[$i] = $crate::__dlsym_name!($($kw)+);
-            $i += 1;
+            // Disabled slots keep the empty sentinel. In particular, two
+            // mutually exclusive declarations may have the same Rust name.
+            $crate::__dlsym_load_stmt!{{$names $i ($crate::__dlsym_name!($($kw)+))} [] $(#[$($attr)*])*}
         )*
     };
     (methods $ctx:tt $abi:literal { $(
@@ -422,8 +423,8 @@ macro_rules! __dlsym_fn_method {
     };
 }
 
-/// Emits `#[cfg(..)]* { symbols[index] = resolve(..)?; } index += 1;`, so
-/// that items disabled by `#[cfg]` are not looked up.
+/// Fills the same slots in the compile-time names and runtime addresses.
+/// A disabled item leaves both slots empty and still advances the index.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __dlsym_load_stmt {

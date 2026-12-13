@@ -103,6 +103,37 @@ fn optional() {
     assert!(unsafe { c.dlsym_missing_static() }.is_none());
 }
 
+#[test]
+fn mutually_exclusive_declarations_share_a_rust_name() {
+    dlsym::library! {
+        struct Conditional {
+            unsafe extern "C" {
+                #[cfg(all())]
+                #[link_name = "abs"]
+                #[optional]
+                fn first(x: c_int) -> c_int;
+                #[cfg(any())]
+                #[link_name = "dlsym_disabled"]
+                fn first();
+
+                #[cfg(any())]
+                #[link_name = "dlsym_disabled"]
+                fn last();
+                #[cfg(all())]
+                #[link_name = "abs"]
+                #[optional]
+                fn last(x: c_int) -> c_int;
+            }
+        }
+    }
+    let bindings = Conditional::load(libc_library()).unwrap();
+    // SAFETY: both enabled declarations are abs with a representable result.
+    unsafe {
+        assert_eq!(bindings.first(-5), Some(5));
+        assert_eq!(bindings.last(-7), Some(7));
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn statics() {
