@@ -72,8 +72,15 @@ fn run(name: &str, work: &Path, code: &str, main: &Path, lib: &Path) {
     )
     .unwrap();
 
+    // The fixture only depends on this checkout. Reuse the versions built
+    // by the outer Cargo invocation and keep the nested build offline too
+    // (Cargo does not forward its command-line `--offline` to subprocesses).
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+    if lock.exists() {
+        std::fs::copy(lock, work.join("Cargo.lock")).unwrap();
+    }
     let out = Command::new(env!("CARGO"))
-        .args(["run", "--quiet", "--manifest-path"])
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
         .arg(work.join("Cargo.toml"))
         .arg("--")
         .arg(lib)
