@@ -2,22 +2,20 @@
 //! primitives (`dlopen`/`dlsym` on Unix, `LoadLibraryExW`/`GetProcAddress` on
 //! Windows).
 //!
-//! The central guarantee of this crate is that **a symbol can never outlive
-//! the library it was loaded from** through safe code:
+//! A symbol keeps its lookup handle alive through its last use.
 //!
-//! - [`Symbol<'lib, T>`](Symbol) borrows its [`Library`], so the borrow checker
-//!   rejects dropping the library while a symbol is alive.
-//! - [`ArcSymbol<T>`](ArcSymbol) keeps the library alive through an
-//!   [`Arc`](std::sync::Arc) for when a borrow is impractical (e.g. `'static`
-//!   storage), without resorting to `transmute`.
-//! - Neither type hands out the raw function pointer through safe code:
-//!   functions are invoked through [`Symbol::call`] (or [`Symbol::with`] for
-//!   variadic ones), so the pointer cannot be copied out and kept past an
-//!   unload by accident.
+//! - [`Symbol<'lib, T>`](Symbol) borrows its [`Library`]. The borrow checker
+//!   rejects dropping the library before the symbol's last use.
+//! - [`ArcSymbol<T>`](ArcSymbol) holds an [`Arc`](std::sync::Arc) for uses
+//!   that require shared ownership, including `'static` storage.
+//! - [`Symbol::as_ptr`] exposes an untyped address with no lifetime.
+//!   Extracting a typed function pointer requires `unsafe`. Use
+//!   [`Symbol::call`] for ordinary functions and [`Symbol::with`] for
+//!   variadic functions.
 //! - The [`library!`] macro generates a struct that owns the library together
 //!   with every resolved symbol, using Rust 2024 `unsafe extern` block
 //!   syntax. This is the shape the `dlsym-gen` tool emits from C headers
-//!   (see [`codegen`], behind the `codegen` feature).
+//!   (see the `codegen` module behind the `codegen` feature).
 //!
 //! ```no_run
 //! # fn main() -> Result<(), dlsym::Error> {
@@ -36,6 +34,8 @@
 //!
 //! # Platform notes
 //!
+//! - **Global lookups.** [`Library::this`] can find symbols in other
+//!   libraries. See [`Library::get`] for provider lifetime requirements.
 //! - **Unloading.** Borrowing only protects your own use of a library. Some
 //!   libraries leave threads, thread-local destructors or callbacks behind
 //!   that crash once they are unloaded; see

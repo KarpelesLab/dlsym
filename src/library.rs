@@ -20,11 +20,7 @@ use crate::{ArcSymbol, Error, Result, Symbol, SymbolName, SymbolType};
 /// callbacks registered elsewhere. Unloading those crashes later, far from
 /// the cause (libclang on Windows is one). Keep such libraries loaded for
 /// the life of the process with [`leak`](Library::leak), a `static`, or
-#[cfg_attr(
-    unix,
-    doc = "[`OpenOptions::no_delete`](crate::os::unix::OpenOptions::no_delete)."
-)]
-#[cfg_attr(not(unix), doc = "`os::unix::OpenOptions::no_delete`.")]
+/// `os::unix::OpenOptions::no_delete` where available.
 pub struct Library {
     handle: ManuallyDrop<imp::Handle>,
 }
