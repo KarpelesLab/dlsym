@@ -90,4 +90,7 @@ pub(crate) enum Lookup {
     Found(*mut std::ffi::c_void),
     /// The symbol does not exist; carries the loader's message.
     NotFound(String),
+    /// A function was found, but could not be made callable.
+    #[cfg(target_os = "fullrust")]
+    WrapFailed(String),
 }

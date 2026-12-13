@@ -46,13 +46,13 @@ type ErrnoLocation = unsafe extern "C" fn() -> *mut c_int;
 /// (each through a thread-pointer-switching trampoline).
 struct Foreign {
     ctx: Context,
-    /// Raw `dlsym`/`dlerror`, for data symbols: [`Context::symbol_raw`]
-    /// returns a trampoline even for data.
+    /// Consult `dlerror` before wrapping functions. `Context::symbol_raw`
+    /// merges null addresses and lookup failures.
     dlsym: DlSym,
     dlerror: DlError,
     /// Serializes `dlsym` + `dlerror` pairs: host threads can end up sharing
     /// one foreign thread (dldota's fallback), hence one `dlerror` slot.
-    data_lookup: Mutex<()>,
+    lookup: Mutex<()>,
     errno_location: Option<ErrnoLocation>,
 }
 
@@ -79,7 +79,7 @@ impl Foreign {
             ctx,
             dlsym,
             dlerror,
-            data_lookup: Mutex::new(()),
+            lookup: Mutex::new(()),
             errno_location,
         })
     }
@@ -97,7 +97,7 @@ impl Foreign {
         // SAFETY: `dlerror` has no preconditions.
         let msg = unsafe { (self.dlerror)() };
         // SAFETY: a non-null `dlerror` result is a valid C string, alive until
-        // the next dl* call (excluded by `data_lookup`).
+        // the next dl* call (excluded by `lookup`).
         (!msg.is_null()).then(|| {
             unsafe { CStr::from_ptr(msg) }
                 .to_string_lossy()
@@ -169,17 +169,7 @@ pub(crate) fn lookup(handle: &Handle, name: &CStr, function: bool) -> Lookup {
         Ok(foreign) => foreign,
         Err(message) => return Lookup::NotFound(message.to_owned()),
     };
-    if function {
-        // A trampoline that switches the thread pointer around the call.
-        return match foreign.ctx.symbol_raw(handle.0, name) {
-            Ok(thunk) => Lookup::Found(thunk.as_ptr()),
-            Err(e) => Lookup::NotFound(e.to_string()),
-        };
-    }
-    let _guard = foreign
-        .data_lookup
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let guard = foreign.lookup.lock().unwrap_or_else(|e| e.into_inner());
     // `dlsym` may legitimately return null; only `dlerror` tells.
     foreign.take_error();
     // SAFETY: the handle is live and `name` is a valid C string.
@@ -188,6 +178,14 @@ pub(crate) fn lookup(handle: &Handle, name: &CStr, function: bool) -> Lookup {
         && let Some(message) = foreign.take_error()
     {
         return Lookup::NotFound(message);
+    }
+    drop(guard);
+    if function && let Some(target) = NonNull::new(addr) {
+        // Only non-null functions need a thread-pointer trampoline.
+        return match foreign.ctx.foreign_raw(target) {
+            Ok(thunk) => Lookup::Found(thunk.as_ptr()),
+            Err(e) => Lookup::WrapFailed(e.to_string()),
+        };
     }
     Lookup::Found(addr)
 }

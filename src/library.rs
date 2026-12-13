@@ -231,6 +231,8 @@ pub(crate) fn convert<T: SymbolType>(name: Cow<'_, CStr>, lookup: Lookup) -> Res
         Lookup::Found(addr) => T::from_address(addr).ok_or_else(|| Error::NullSymbol {
             name: name.into_owned(),
         }),
+        #[cfg(target_os = "fullrust")]
+        Lookup::WrapFailed(message) => Err(Error::Wrap { message }),
         Lookup::NotFound(message) => Err(Error::SymbolNotFound {
             name: name.into_owned(),
             message,

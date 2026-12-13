@@ -20,6 +20,8 @@ unsafe impl<const N: usize> Sync for Symbols<N> {}
 pub fn resolve(lib: &Library, name: &CStr, optional: bool, function: bool) -> Result<*mut c_void> {
     match imp::lookup(lib.handle(), name, function) {
         Lookup::Found(addr) if !addr.is_null() => Ok(addr),
+        #[cfg(target_os = "fullrust")]
+        Lookup::WrapFailed(message) => Err(Error::Wrap { message }),
         _ if optional => Ok(std::ptr::null_mut()),
         Lookup::Found(_) => Err(Error::NullSymbol { name: name.into() }),
         Lookup::NotFound(message) => Err(Error::SymbolNotFound {
