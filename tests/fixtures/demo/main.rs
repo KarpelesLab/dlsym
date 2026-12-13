@@ -178,6 +178,14 @@ fn main() {
     assert_eq!(buf, [7; 4]);
     assert_eq!(d.demo_parse_rs(c"42"), Ok(42));
     assert_eq!(d.demo_parse_rs(c"x"), Err(-1));
+    assert_eq!(d.demo_output_rs(42), Ok(42));
+    assert_eq!(d.demo_pair_rs(&[], &[]), 0);
+    assert_eq!(d.demo_pair_rs(&[1, 2], &[3, 4]), 2);
+    for (a, b) in [(&[][..], &[1][..]), (&[1][..], &[][..])] {
+        assert!(std::panic::catch_unwind(|| d.demo_pair_rs(a, b)).is_err());
+    }
+    assert_eq!(d.demo_byte_name_rs(Some(c"abc")), Some(c"named"));
+    assert_eq!(d.demo_byte_name_rs(None), None);
     assert_eq!(d.demo_checked_rs(5), Ok(10));
     assert_eq!(d.demo_checked_rs(-1), Err(-22));
     if cfg!(unix) {

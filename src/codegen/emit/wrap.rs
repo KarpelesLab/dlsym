@@ -2,6 +2,7 @@
 //! `(pointer, length)` pairs, out-parameters returned, and error codes
 //! turned into `Result`.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::{Emitter, Options, glob, ident, rust_type};
@@ -26,6 +27,9 @@ use crate::codegen::ir::{Function, Header, Item, Type};
 /// Library functions get the wrapper as a `{name}_rs` method next to the
 /// raw one; methods of [`Owned`](super::Owned) handles and C++ objects, and
 /// their constructors, use the annotations directly.
+///
+/// A slice wrapper panics before the foreign call if its length does not
+/// fit the C length type or if slices sharing a length differ in size.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Wrap {
@@ -181,7 +185,7 @@ impl Emitter<'_> {
                 mutable: bool,
                 elem: String,
             },
-            Len(usize),
+            Len(Vec<usize>),
             Out(String),
             /// An out-parameter receiving an owned handle (its wrapper).
             OutOwned(String, String),
@@ -200,6 +204,9 @@ impl Emitter<'_> {
         }
         for (ptr, len) in &w.slices {
             let (p, l) = (find(ptr)?, find(len)?);
+            if matches!(how[p], Arg::Slice { .. }) {
+                return Err(format!("multiple slice lengths for `{ptr}`"));
+            }
             let Type::Pointer { pointee, is_const } = self.resolve(&params[p].ty) else {
                 return Err(format!("`{ptr}` is not a pointer"));
             };
@@ -216,7 +223,11 @@ impl Emitter<'_> {
                 mutable: !is_const,
                 elem,
             };
-            how[l] = Arg::Len(p);
+            match &mut how[l] {
+                Arg::Plain => how[l] = Arg::Len(vec![p]),
+                Arg::Len(pointers) => pointers.push(p),
+                _ => return Err(format!("conflicting annotations for `{len}`")),
+            }
         }
         for out in &w.outs {
             let i = find(out)?;
@@ -249,10 +260,24 @@ impl Emitter<'_> {
             ret_expr: String::new(),
             uses_ret: true,
         };
+        // Look up annotations using the original C names, then give each
+        // parameter a distinct Rust identifier. Reserve all internal locals
+        // (including the bindings and object storage of C++ constructors).
+        let mut used: HashSet<String> = ["ret", "lib", "storage"].map(String::from).into();
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let mut name = ident(name);
+                while !used.insert(name.clone()) {
+                    name.push('_');
+                }
+                name
+            })
+            .collect();
         // Out-parameters: name, returned type, and whether it is a handle.
         let mut outs: Vec<(String, String, bool)> = Vec::new();
         for (i, a) in how.iter().enumerate() {
-            let n = ident(&names[i]);
+            let n = names[i].clone();
             match a {
                 Arg::Plain => {
                     let _ = write!(plan.params, ", {n}: {}", rust_type(&params[i].ty));
@@ -260,7 +285,7 @@ impl Emitter<'_> {
                 }
                 Arg::Str => {
                     let _ = write!(plan.params, ", {n}: &::core::ffi::CStr");
-                    plan.args.push(format!("{n}.as_ptr()"));
+                    plan.args.push(format!("{n}.as_ptr().cast()"));
                 }
                 Arg::OptStr => {
                     let _ = write!(
@@ -268,7 +293,7 @@ impl Emitter<'_> {
                         ", {n}: ::core::option::Option<&::core::ffi::CStr>"
                     );
                     plan.args.push(format!(
-                        "{n}.map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr)"
+                        "{n}.map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr).cast()"
                     ));
                 }
                 Arg::Slice { mutable, elem } => {
@@ -280,8 +305,15 @@ impl Emitter<'_> {
                     let _ = write!(plan.params, ", {n}: {r}[{elem}]");
                     plan.args.push(format!("{n}.{m}().cast()"));
                 }
-                Arg::Len(p) => {
-                    let slice = ident(&names[*p]);
+                Arg::Len(pointers) => {
+                    let slice = &names[pointers[0]];
+                    for &p in &pointers[1..] {
+                        let _ = writeln!(
+                            plan.setup,
+                            "        assert_eq!({slice}.len(), {}.len(), \"slices sharing `{n}` must have equal lengths\");",
+                            names[p],
+                        );
+                    }
                     let ty = rust_type(&params[i].ty);
                     if ty == "usize" {
                         let _ = writeln!(plan.setup, "        let {n} = {slice}.len();");
@@ -419,7 +451,7 @@ impl Emitter<'_> {
                 let conv = "if ret.is_null() { ::core::option::Option::None } else {\n            \
                             // SAFETY: the library returns a NUL-terminated string that lives as\n            \
                             // long as it does (`ret=static-str`), and `self` borrows the library.\n            \
-                            ::core::option::Option::Some(unsafe { ::core::ffi::CStr::from_ptr(ret) })\n        }";
+                            ::core::option::Option::Some(unsafe { ::core::ffi::CStr::from_ptr(ret.cast()) })\n        }";
                 if outs.is_empty() {
                     (plan.ret_ty, plan.ret_expr) = (s.into(), conv.into());
                 } else {

@@ -115,6 +115,15 @@ int demo_parse(const char *text, int *out) {
     *out = (int)v;
     return 0;
 }
+int demo_output(int ret_, int *ret) { *ret = ret_; return 0; }
+size_t demo_pair(const int *a, const int *b, size_t len) {
+    (void)a;
+    (void)b;
+    return len;
+}
+const unsigned char *demo_byte_name(const unsigned char *name) {
+    return name ? (const unsigned char *)"named" : NULL;
+}
 int demo_checked(int x) { return x < 0 ? -22 : x * 2; }
 int demo_fail_errno(int code) {
     errno = code;
