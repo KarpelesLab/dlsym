@@ -165,7 +165,7 @@ fn demo_library() {
         "{:?}",
         generated.warnings
     );
-    let code = generated.code;
+    let mut code = generated.code;
 
     // Check the generated code, then build a crate around it.
     for needle in [
@@ -197,7 +197,45 @@ fn demo_library() {
         "static inline functions have no symbol"
     );
     assert!(!code.contains("DEMO_EMPTY") && !code.contains("DEMO_FUNC_LIKE"));
+    check_builder_defaults(&work, &lib, &mut code);
     run("demo", &work, &code, &fixtures().join("main.rs"), &lib);
+}
+
+/// Use the same host library to distinguish a skipped probe from a real one.
+/// A function-only header has no record layout assertions to catch a mismatch.
+fn check_builder_defaults(work: &Path, lib: &Path, bindings: &mut String) {
+    let dep = work.join("declaration.h");
+    let header = work.join("inputs.h");
+    std::fs::write(&dep, "int demo_not_implemented(void);\n").unwrap();
+    std::fs::write(&header, "#include \"declaration.h\"\n").unwrap();
+    let builder = || {
+        Builder::default()
+            .header(&header)
+            .library_name(lib.to_str().unwrap())
+    };
+    let target = "i686-pc-windows-msvc";
+    let generated = builder().target(target).generate().unwrap();
+    for path in [dep, header.clone()] {
+        assert!(generated.headers.contains(&path.canonicalize().unwrap()));
+    }
+    for needle in [
+        "target_arch = \"x86\"",
+        "target_os = \"windows\"",
+        "::core::compile_error!",
+        "pub fn demo_not_implemented()",
+    ] {
+        assert!(generated.code.contains(needle), "missing {needle:?}");
+    }
+    assert!(!generated.code.contains("#[optional]"));
+
+    let probed = builder().probe(true).target(target).generate().unwrap();
+    assert!(probed.code.contains("#[optional]"));
+    let native = builder().generate().unwrap();
+    assert!(native.code.contains("pub struct Bindings {"));
+    assert!(native.code.contains("#[optional]"));
+    bindings.push_str("\nmod defaults {\n");
+    bindings.push_str(&native.code);
+    bindings.push_str("}\n");
 }
 
 #[test]
