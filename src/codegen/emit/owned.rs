@@ -71,13 +71,13 @@ impl Emitter<'_> {
                 _ => None,
             })
             .collect();
-        let method_names: HashSet<&str> = header
+        let mut method_names: HashSet<String> = header
             .items
             .iter()
             .filter_map(|i| match i {
-                Item::Function(f) => Some(f.name.as_str()),
-                Item::Var(v) => Some(v.name.as_str()),
-                Item::MacroFn(m) => Some(m.name.as_str()),
+                Item::Function(f) => Some(ident(&f.name)),
+                Item::Var(v) => Some(ident(&v.name)),
+                Item::MacroFn(m) => Some(ident(&m.name)),
                 _ => None,
             })
             .collect();
@@ -170,13 +170,6 @@ impl Emitter<'_> {
                     self.warn(format!("skipped constructor `{ctor}`: no such function"));
                     continue;
                 };
-                let method = format!("{ctor}_owned");
-                if method_names.contains(method.as_str()) {
-                    self.warn(format!(
-                        "skipped constructor `{ctor}`: `{method}` already exists"
-                    ));
-                    continue;
-                }
                 if rust_type(&f.ret) != raw {
                     self.warn(format!(
                         "skipped constructor `{ctor}`: does not return a `{}`",
@@ -187,6 +180,13 @@ impl Emitter<'_> {
                 let Some((plan, safe)) = self.ctor_plan(f, 0, opts, "self") else {
                     continue;
                 };
+                let method = format!("{ctor}_owned");
+                if !method_names.insert(method.clone()) {
+                    self.warn(format!(
+                        "skipped constructor `{ctor}`: `{method}` already exists"
+                    ));
+                    continue;
+                }
                 let optional = opts.optional.iter().any(|p| glob(p, ctor));
                 let call = format!(
                     "self.{}({}){}",
@@ -530,6 +530,68 @@ impl Emitter<'_> {
                 self.out,
                 "\nimpl {wrapper}<'_> {{\n{}}}\n",
                 methods.trim_end_matches('\n').to_owned() + "\n"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::emit::emit_with_warnings;
+    use crate::codegen::ir::Param;
+
+    #[test]
+    fn constructor_names_and_shared_lengths() {
+        let handle = Type::ptr(Type::Named("widget".into()));
+        let param = |name: &str, ty| Param {
+            name: Some(name.into()),
+            ty,
+        };
+        let function = |name: &str, params, ret| {
+            Item::Function(Function {
+                name: name.into(),
+                link_name: None,
+                params,
+                ret,
+                variadic: false,
+                abi: Default::default(),
+                doc: None,
+                member: None,
+            })
+        };
+        let header = Header {
+            items: vec![
+                function("release", vec![param("w", handle.clone())], Type::Void),
+                function(
+                    "create",
+                    vec![
+                        param("lib", Type::const_ptr(Type::Int)),
+                        param("storage", Type::const_ptr(Type::Int)),
+                        param("ret", Type::USize),
+                    ],
+                    handle,
+                ),
+            ],
+        };
+        for (a, b) in [("lib", "storage"), ("storage", "lib")] {
+            let opts = Options {
+                owned: vec![Owned::new("widget", "release", ["create", "create"])],
+                wraps: vec![Wrap::parse(&format!("create:slice={a}/ret,slice={b}/ret")).unwrap()],
+                ..Options::default()
+            };
+            let (code, warnings) = emit_with_warnings(&header, &opts);
+            assert_eq!(code.matches("fn create_owned(").count(), 1);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("`create_owned` already exists"))
+            );
+            // Both the typed wrapper and constructor check the lengths.
+            let check = format!("assert_eq!({a}_.len(), {b}_.len(),");
+            assert_eq!(code.matches(&check).count(), 2);
+            assert!(
+                code.contains("self.create(lib_.as_ptr().cast(), storage_.as_ptr().cast(), ret_)")
             );
         }
     }
