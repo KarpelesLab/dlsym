@@ -17,7 +17,7 @@
 //! are looked up by their mangled names as clang computes them for the
 //! target. Functions not declared `noexcept` use the `C-unwind` ABI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1730,11 +1730,28 @@ fn evaluate_macros(
     let mut out = Vec::new();
     let mut probes = String::from(umbrella);
     let mut numeric = Vec::new();
-    // C allows identical redefinitions (e.g. in gl.h and glext.h); keep the
-    // first.
+    let mut strings = Vec::new();
+    // A definition cursor survives #undef. Ask clang which exact definition
+    // is active at the end of the umbrella, including function-like macros
+    // which would need arguments for ordinary expansion. Put the probes
+    // before numeric evaluation so that a malformed expression cannot
+    // interfere with preprocessing them.
     let mut seen = HashSet::new();
+    for name in macros
+        .iter()
+        .map(|(n, _)| n.clone())
+        .chain(ctx.fn_macros.iter().map(|c| c.spelling()))
+    {
+        if seen.insert(name.clone()) {
+            probes.push_str(&format!("\n#ifdef {name}\n#endif\n"));
+        }
+    }
+    if seen.is_empty() {
+        return out;
+    }
+    let probe_end = probes.len();
     for (name, cursor) in macros {
-        if ctx.value_names.contains(name) || !seen.insert(name.as_str()) {
+        if ctx.value_names.contains(name) {
             continue;
         }
         let tokens = ctx.tu.tokens(*cursor);
@@ -1749,12 +1766,7 @@ fn evaluate_macros(
                 .collect::<Option<Vec<_>>>()
                 .map(|parts| parts.concat());
             if let Some(bytes) = bytes.filter(|b| !b.contains(&0)) {
-                ctx.value_names.insert(name.clone());
-                out.push(Item::Const(Const {
-                    name: name.clone(),
-                    value: ConstValue::Str(bytes),
-                    doc: None,
-                }));
+                strings.push((cursor.location(), name, bytes));
             }
             continue;
         }
@@ -1762,15 +1774,37 @@ fn evaluate_macros(
             "\nstatic const __auto_type {MACRO_PREFIX}{} = ({name});",
             numeric.len()
         ));
-        numeric.push(name.clone());
+        numeric.push((cursor.location(), name));
     }
-    if numeric.is_empty() {
-        return out;
-    }
-    let Ok(tu) = Tu::parse(lib, UMBRELLA, args, &[(UMBRELLA.into(), probes)], false) else {
+    let Ok(tu) = Tu::parse(lib, UMBRELLA, args, &[(UMBRELLA.into(), probes)], true) else {
+        ctx.fn_macros.clear();
+        ctx.warn("could not determine the active macro definitions".into());
         return out;
     };
-    for c in tu.cursor().children() {
+    let children = tu.cursor().children();
+    let active: BTreeSet<_> = children
+        .iter()
+        .filter(|c| c.kind() == clang::MACRO_EXPANSION)
+        .filter(|c| {
+            let loc = c.location();
+            loc.file == UMBRELLA && (loc.offset as usize) < probe_end
+        })
+        .filter_map(|c| c.definition().map(|d| d.location()))
+        .collect();
+    ctx.fn_macros.retain(|c| active.contains(&c.location()));
+    for (loc, name, bytes) in strings {
+        if active.contains(&loc) && ctx.value_names.insert(name.clone()) {
+            out.push(Item::Const(Const {
+                name: name.clone(),
+                value: ConstValue::Str(bytes),
+                doc: None,
+            }));
+        }
+    }
+    for c in children {
+        if c.kind() != clang::VAR_DECL || c.location().file != UMBRELLA {
+            continue;
+        }
         let spelling = c.spelling();
         let Some(i) = spelling
             .strip_prefix(MACRO_PREFIX)
@@ -1778,7 +1812,13 @@ fn evaluate_macros(
         else {
             continue;
         };
-        let name = &numeric[i];
+        let Some((loc, name)) = numeric.get(i) else {
+            continue;
+        };
+        let name = *name;
+        if !active.contains(loc) || ctx.value_names.contains(name) {
+            continue;
+        }
         let ty = integer_type(c.cursor_type());
         let value = match c.evaluate() {
             Some(clang::Evaluated::Int(v)) if is_integer(&ty) => ConstValue::Int(v, ty),

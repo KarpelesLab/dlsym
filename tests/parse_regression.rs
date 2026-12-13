@@ -280,3 +280,56 @@ fn method_allowlist_selects_its_class_and_cpp_exceptions_follow_the_declaration(
         ]
     );
 }
+
+#[test]
+fn macros_use_the_active_definition() {
+    use dlsym::codegen::ir::{ConstValue, Item, MacroArg};
+    let opts = header(
+        "redefined.h",
+        r#"
+        int add(int a, int b);
+        #define LABEL "first"
+        #undef LABEL
+        #define LABEL "last"
+        #define MARKER 2
+        #undef MARKER
+        #define MARKER 3
+        #define CALL(x) add(x, 4)
+        #undef CALL
+        #define CALL(x) add(x, 5)
+        #define OBSOLETE(x) add(x, 6)
+        #undef OBSOLETE
+        #define INACTIVE "old"
+        #undef INACTIVE
+        #define SWITCH(x) add(x, 7)
+        #undef SWITCH
+        #define SWITCH "now a string"
+    "#,
+    );
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    let mut expected = vec!["LABEL", "MARKER", "CALL", "SWITCH"];
+    for item in parsed.header.items {
+        let name = match item {
+            Item::Const(c) => {
+                match c.name.as_str() {
+                    "LABEL" => assert_eq!(c.value, ConstValue::Str(b"last".to_vec())),
+                    "SWITCH" => assert_eq!(c.value, ConstValue::Str(b"now a string".to_vec())),
+                    "MARKER" => assert!(matches!(c.value, ConstValue::Int(3, _))),
+                    _ => panic!("unexpected constant {c:?}"),
+                }
+                c.name
+            }
+            Item::MacroFn(f) => {
+                assert_eq!(f.name, "CALL");
+                assert_eq!(f.args, [MacroArg::Param(0), MacroArg::Int(5)]);
+                f.name
+            }
+            _ => continue,
+        };
+        let i = expected.iter().position(|n| *n == name).unwrap();
+        expected.remove(i);
+    }
+    assert!(expected.is_empty(), "missing {expected:?}");
+}

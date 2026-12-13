@@ -233,6 +233,7 @@ pub(crate) const TYPE_ALIAS_DECL: c_int = 36;
 pub(crate) const CXX_BASE_SPECIFIER: c_int = 44;
 pub(crate) const ASM_LABEL_ATTR: c_int = 407;
 pub(crate) const MACRO_DEFINITION: c_int = 501;
+pub(crate) const MACRO_EXPANSION: c_int = 502;
 pub(crate) const INCLUSION_DIRECTIVE: c_int = 503;
 
 // Type kinds.
