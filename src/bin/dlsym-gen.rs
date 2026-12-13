@@ -125,6 +125,14 @@ enum Command {
     Version,
 }
 
+// Reports can be written into a new crate or alongside existing output.
+// Compare absolute paths even when the files do not exist yet.
+fn output_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut a = Args::default();
     let mut overrides = Vec::new();
@@ -190,12 +198,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
         if a.targets.len() < 2 {
             return Err("--abi-report needs at least two --target options".into());
         }
-        if a.output.as_ref() == Some(report)
-            || a.crate_dir.as_ref().is_some_and(|d| {
-                ["Cargo.toml", "src/lib.rs", "src/bindings.rs"]
-                    .iter()
-                    .any(|f| d.join(f) == *report)
-            })
+        let path = output_path(report);
+        if report != Path::new("-")
+            && (a.output.as_ref().is_some_and(|o| output_path(o) == path)
+                || a.crate_dir.as_ref().is_some_and(|d| {
+                    ["Cargo.toml", "src/lib.rs", "src/bindings.rs"]
+                        .iter()
+                        .any(|f| output_path(&d.join(f)) == path)
+                }))
         {
             return Err("--abi-report cannot replace a bindings output".into());
         }
@@ -360,6 +370,11 @@ fn run(args: &Args) -> Result<(), String> {
         builder = builder.probe(probe);
     }
     let generated = builder.generate().map_err(|e| e.to_string())?;
+    if let Some(dir) = &args.crate_dir {
+        // The report may live under the new crate, including in src/.
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+    }
     if let Some(path) = &args.report {
         let report = if generated.differences.is_empty() {
             "No declaration differences detected.\n".into()
@@ -369,6 +384,12 @@ fn run(args: &Args) -> Result<(), String> {
         if path == Path::new("-") {
             eprint!("{report}");
         } else {
+            if generated.headers.contains(&output_path(path)) {
+                return Err(format!(
+                    "--abi-report cannot replace input header {}",
+                    path.display()
+                ));
+            }
             std::fs::write(path, report).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
@@ -409,7 +430,6 @@ fn write_crate(
 ) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let src = dir.join("src");
-    std::fs::create_dir_all(&src).map_err(|e| io(&src, e))?;
     let name = match name {
         Some(n) => n.to_owned(),
         None => std::fs::canonicalize(dir)
@@ -438,6 +458,13 @@ fn write_crate(
 
     let lib_rs = src.join("lib.rs");
     if !lib_rs.exists() {
+        // A header named bindings.h defaults to a struct named Bindings.
+        // Re-exporting the trait under that name would hide the struct.
+        let (trait_export, trait_name) = if struct_name == "Bindings" {
+            ("Bindings as BindingsTrait", "BindingsTrait")
+        } else {
+            ("Bindings", "Bindings")
+        };
         let open = if !has_default {
             format!("{struct_name}::open(\"path/to/library\")")
         } else {
@@ -447,7 +474,7 @@ fn write_crate(
             "//! Bindings to `{headers}`, loaded at run time with [`dlsym`].\n\
              //!\n\
              //! ```no_run\n\
-             //! use {lib_name}::{{Bindings, {struct_name}}};\n\
+             //! use {lib_name}::{{{trait_name}, {struct_name}}};\n\
              //!\n\
              //! # fn main() -> dlsym::Result<()> {{\n\
              //! // SAFETY: the trusted library matches these bindings and its\n\
@@ -461,7 +488,7 @@ fn write_crate(
              mod bindings;\n\
              \n\
              pub use bindings::*;\n\
-             pub use dlsym::{{self, Bindings}};\n",
+             pub use dlsym::{{self, {trait_export}}};\n",
             headers = headers.join("`, `"),
         );
         std::fs::write(&lib_rs, text).map_err(|e| io(&lib_rs, e))?;
@@ -511,6 +538,17 @@ mod tests {
             &["--target", "t", "--target-arg", "broken", "x.h"],
             &["--target", "a", "--target", "b", "--target-header", "b=b.h"],
             &["--abi-report", "report", "x.h"],
+            &[
+                "--target",
+                "a",
+                "--target",
+                "b",
+                "--abi-report",
+                "Cargo.toml",
+                "--crate",
+                ".",
+                "x.h",
+            ],
             &[
                 "--target",
                 "a",

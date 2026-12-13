@@ -2,7 +2,7 @@
 #![cfg(feature = "codegen")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use dlsym::codegen::{Builder, Generated, Target, parse};
 
@@ -186,6 +186,19 @@ fn per_target_headers_and_duplicate_guards() {
     }
 }
 
+fn check_cli(output: &Output) -> bool {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("libclang")
+        && !std::env::var("DLSYM_REQUIRE_E2E").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        eprintln!("skipping CLI test: {stderr}");
+        return false;
+    }
+    assert!(output.status.success(), "{stderr}");
+    true
+}
+
 #[test]
 fn cli_target_inputs_and_abi_report() {
     use std::fs;
@@ -239,15 +252,9 @@ fn cli_target_inputs_and_abi_report() {
         ])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success()
-        && stderr.contains("libclang")
-        && !std::env::var("DLSYM_REQUIRE_E2E").is_ok_and(|v| !v.is_empty() && v != "0")
-    {
-        eprintln!("skipping CLI test: {stderr}");
+    if !check_cli(&output) {
         return;
     }
-    assert!(output.status.success(), "{stderr}");
     let code = fs::read_to_string(root.join("bindings.rs")).unwrap();
     assert_eq!(code.matches("pub fn shared(").count(), 1);
     assert_eq!(code.matches("pub fn variant(").count(), 2);
@@ -264,4 +271,45 @@ fn cli_target_inputs_and_abi_report() {
         assert!(report.contains(needle), "{report}");
     }
     assert!(!report.contains("function shared"));
+}
+
+#[test]
+fn new_crate_accepts_a_nested_report_and_a_bindings_header() {
+    use std::fs;
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("new-crate-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let header = "long example(long value);";
+    fs::write(root.join("bindings.h"), header).unwrap();
+    let generate = |report: &str| {
+        Command::new(env!("CARGO_BIN_EXE_dlsym-gen"))
+            .current_dir(&root)
+            .args([
+                "bindings.h",
+                "--target",
+                LINUX,
+                "--target",
+                WINDOWS,
+                "--crate",
+                "example-dl",
+                "--abi-report",
+                report,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = generate("example-dl/abi.txt");
+    if !check_cli(&output) {
+        return;
+    }
+    let report = fs::read_to_string(root.join("example-dl/abi.txt")).unwrap();
+    assert!(report.contains("function example"), "{report}");
+    let lib = fs::read_to_string(root.join("example-dl/src/lib.rs")).unwrap();
+    assert!(lib.contains("Bindings as BindingsTrait"));
+    assert!(lib.contains("use example_dl::{BindingsTrait, Bindings};"));
+
+    let output = generate("./bindings.h");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("input header"));
+    assert_eq!(fs::read_to_string(root.join("bindings.h")).unwrap(), header);
 }
