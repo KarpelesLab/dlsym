@@ -46,11 +46,25 @@ pub mod parse;
 /// Output from [`Builder::generate`] has no module-level attributes, so it
 /// can be pulled in with `include!`; put
 /// [`emit::ALLOW_ATTRIBUTES`] on the surrounding module.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Builder {
     parse: parse::Options,
     emit: emit::Options,
     probe: bool,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            parse: parse::Options::default(),
+            emit: emit::Options {
+                struct_name: "Bindings".into(),
+                no_module_attributes: true,
+                ..Default::default()
+            },
+            probe: true,
+        }
+    }
 }
 
 /// Generated bindings.
@@ -74,11 +88,7 @@ impl Builder {
     /// Creates a builder with default options. The struct is named
     /// `Bindings` unless [`struct_name`](Builder::struct_name) is called.
     pub fn new() -> Self {
-        let mut b = Self::default();
-        b.emit.struct_name = "Bindings".into();
-        b.emit.no_module_attributes = true;
-        b.probe = true;
-        b
+        Self::default()
     }
 
     /// Whether to [`probe`] the library named by
@@ -281,4 +291,19 @@ pub fn probe(header: &ir::Header, names: &[String]) -> (Option<String>, Vec<Stri
         }
     }
     (Some(name), missing, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_builder_is_ready_for_include() {
+        for builder in [Builder::new(), Builder::default()] {
+            assert!(builder.probe);
+            let output = emit::emit(&ir::Header::default(), &builder.emit);
+            assert!(output.contains("pub struct Bindings {"));
+            assert!(!output.contains("#!["));
+        }
+    }
 }
