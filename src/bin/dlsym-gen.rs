@@ -5,6 +5,9 @@ use std::process::ExitCode;
 
 use dlsym::codegen::{emit, parse};
 
+#[path = "dlsym-gen/manifest.rs"]
+mod manifest;
+
 const USAGE: &str = "\
 usage: dlsym-gen [options] <header.h>... [-- <clang args>...]
 
@@ -13,7 +16,8 @@ Generates Rust bindings that load a C library at run time with dlsym.
 Output:
   -o, --output <file>       write the bindings module to <file> (default: stdout)
       --crate <dir>         write a crate to <dir>: Cargo.toml and src/lib.rs
-                            (only if missing) and src/bindings.rs (always)
+                            (only if missing) and update src/bindings.rs.
+                            Refuse incompatible generated dlsym versions
       --crate-name <name>   package name for --crate (default: the directory name)
 
 Bindings:
@@ -260,6 +264,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    if let Some(dir) = &args.crate_dir {
+        manifest::check(dir, args.quiet)?;
+    }
     let parsed = parse::parse(&args.parse).map_err(|e| e.to_string())?;
     let struct_name = args.struct_name.clone().unwrap_or_else(|| {
         // Avoid clashing with a type of the same name (`class Hunspell`).
