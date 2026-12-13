@@ -62,6 +62,9 @@ pub struct Options {
 pub struct Parsed {
     /// The extracted declarations.
     pub header: Header,
+    /// Sorted, deduplicated input and transitive include paths for build
+    /// scripts. This also covers headers outside the binding selection.
+    pub headers: Vec<PathBuf>,
     /// Non-fatal problems (skipped items, clang warnings).
     pub warnings: Vec<String>,
     /// The libclang version used.
@@ -163,7 +166,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     let mut ctx = Ctx::new(&tu, opts, inputs);
     ctx.warnings = warnings;
     let top = ctx.top_level();
-    ctx.select_files(&top);
+    let headers = ctx.select_files(&top);
     ctx.name_types(&top);
     let macros = ctx.roots(&top);
     ctx.finish_records();
@@ -173,6 +176,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     let header = ctx.take_header(consts);
     Ok(Parsed {
         header,
+        headers,
         warnings: ctx.warnings,
         clang_version,
         target,
@@ -394,20 +398,23 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             && !self.opts.block.iter().any(|p| glob(p, name))
     }
 
-    /// Adds files included with `#include "..."` from selected files.
-    fn select_files(&mut self, top: &[Cursor<'tu>]) {
+    /// Collects every included file for rebuild tracking, selecting declarations
+    /// only from files that belong to the library.
+    fn select_files(&mut self, top: &[Cursor<'tu>]) -> Vec<PathBuf> {
+        let mut headers: Vec<PathBuf> = self.selected.iter().map(PathBuf::from).collect();
         for &c in top {
             if c.kind() != clang::INCLUSION_DIRECTIVE {
-                continue;
-            }
-            let from = self.canonical_file(&c.location().file);
-            if !self.selected.contains(&from) {
                 continue;
             }
             let Some(file) = c.included_file() else {
                 continue;
             };
             let file = self.canonical_file(&file);
+            headers.push(PathBuf::from(&file));
+            let from = self.canonical_file(&c.location().file);
+            if !self.selected.contains(&from) {
+                continue;
+            }
             let quoted = self
                 .tu
                 .tokens(c)
@@ -417,6 +424,9 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                 self.selected.insert(file);
             }
         }
+        headers.sort_unstable();
+        headers.dedup();
+        headers
     }
 
     /// Whether an `#include <...>` from `from` stays within the same
