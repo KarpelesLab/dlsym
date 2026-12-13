@@ -71,6 +71,8 @@ pub struct Parsed {
     pub clang_version: String,
     /// The target triple clang parsed for (layouts are only valid there).
     pub target: Option<String>,
+    /// Pointer width in bits reported by clang for the actual parse target.
+    pub pointer_width: Option<u32>,
     /// Whether the caller selected a target or architecture, including
     /// through clang arguments such as `--target` or `-m32`.
     pub explicit_target: bool,
@@ -180,7 +182,8 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     }
     warnings.extend(errors);
 
-    let target = tu.target_triple().or_else(|| opts.target.clone());
+    let (target, pointer_width) = tu.target_info();
+    let target = target.or_else(|| opts.target.clone());
     let explicit_target = user_args.iter().any(|arg| {
         matches!(
             arg.as_str(),
@@ -206,6 +209,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
         warnings: ctx.warnings,
         clang_version,
         target,
+        pointer_width,
         explicit_target,
     })
 }

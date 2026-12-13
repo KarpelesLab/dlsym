@@ -106,6 +106,8 @@ crate::library! {
             #[optional]
             fn clang_TargetInfo_getTriple(info: *mut c_void) -> CXString;
             #[optional]
+            fn clang_TargetInfo_getPointerWidth(info: *mut c_void) -> c_int;
+            #[optional]
             fn clang_TargetInfo_dispose(info: *mut c_void);
             fn clang_visitChildren(parent: CXCursor, visitor: CXVisitor, data: *mut c_void) -> c_uint;
             fn clang_getCString(s: CXString) -> *const c_char;
@@ -361,7 +363,9 @@ fn find(explicit: Option<&Path>) -> Result<LibClang, String> {
     }
 
     for candidate in candidates {
-        // SAFETY: libclang's initialisers are trusted.
+        // SAFETY: the configured paths and system search locations are
+        // trusted to supply libclang with the stable C API declared above,
+        // including ABI-compatible symbols and safe startup and teardown.
         match unsafe { LibClang::open(&candidate) } {
             Ok(lib) => return Ok(lib),
             Err(e) => tried.push(format!("  {}: {e}", candidate.display())),
@@ -585,18 +589,23 @@ impl<'a> Tu<'a> {
         }
     }
 
-    /// The target triple clang parsed for, if libclang can tell.
-    pub(crate) fn target_triple(&self) -> Option<String> {
+    /// Clang's effective target triple and pointer width in bits, when available.
+    pub(crate) fn target_info(&self) -> (Option<String>, Option<u32>) {
         let lib = self.lib;
         // SAFETY: the TU is live; the target info is disposed once.
         unsafe {
-            let info = lib.clang_getTranslationUnitTargetInfo(self.tu)?;
-            if info.is_null() {
-                return None;
-            }
+            let Some(info) = lib
+                .clang_getTranslationUnitTargetInfo(self.tu)
+                .filter(|p| !p.is_null())
+            else {
+                return (None, None);
+            };
             let triple = lib.clang_TargetInfo_getTriple(info).map(|s| take(lib, s));
+            let width = lib
+                .clang_TargetInfo_getPointerWidth(info)
+                .and_then(|n| u32::try_from(n).ok());
             lib.clang_TargetInfo_dispose(info);
-            triple
+            (triple, width)
         }
     }
 

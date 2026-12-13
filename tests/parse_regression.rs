@@ -149,6 +149,17 @@ fn plain_char_bitfields_respect_target_signedness() {
 }
 
 #[test]
+fn clang_arguments_can_override_the_requested_pointer_width() {
+    let mut opts = header("pointer-width.h", "void take(void *ptr);");
+    opts.target = Some("x86_64-unknown-linux-gnu".into());
+    opts.clang_args = vec!["-nostdinc".into(), "-m32".into()];
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    assert_eq!(parsed.pointer_width, Some(32));
+}
+
+#[test]
 fn calling_conventions_are_explicit_for_functions_and_callbacks() {
     use dlsym::codegen::ir::{Abi, Item, Type};
     let mut opts = header(
@@ -169,6 +180,7 @@ fn calling_conventions_are_explicit_for_functions_and_callbacks() {
         return;
     };
     assert!(parsed.explicit_target);
+    assert_eq!(parsed.pointer_width, Some(64));
     let mut normal = false;
     let mut alternate = false;
     let mut callback = false;
