@@ -17,6 +17,17 @@
 //! are looked up by their mangled names as clang computes them for the
 //! target. Functions not declared `noexcept` use the `C-unwind` ABI.
 //!
+//! Public virtual methods on classes with no bases use the primary vtable
+//! on 64-bit x86-64 and AArch64 Linux, FreeBSD and macOS Itanium ABI targets.
+//! This includes pure virtual and inline methods. A derived implementation
+//! can be passed through a valid base pointer. Inherited vtables, relative
+//! vtables, variadic methods and other C++ ABIs are skipped with warnings.
+//! Dispatch supports up to eleven explicit arguments. It requires an
+//! ABI-compatible live receiver and returns a [`crate::Result`] because
+//! [`crate::Library::wrap`] can fail. Raw calls always require `unsafe`.
+//! Owned receivers can use `safe_handle`, but typed argument conversions
+//! and optional symbol resolution do not apply to virtual calls.
+//!
 //! For class template specializations used by value, the parser asks Clang
 //! to instantiate the actual type and verify standard layout, trivial copy
 //! construction and destruction. It needs concrete, nonempty fields and no
@@ -218,7 +229,14 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     });
     let mut probes = templates::Probes::default();
     let (mut ctx, headers, macros) = loop {
-        let mut ctx = Ctx::new(&tu, opts, inputs.clone(), cpp, target.as_deref());
+        let mut ctx = Ctx::new(
+            &tu,
+            opts,
+            inputs.clone(),
+            cpp,
+            target.as_deref(),
+            pointer_width,
+        );
         let top = ctx.top_level();
         let headers = ctx.select_files(&top);
         probes.read(&top, &mut ctx);
@@ -402,6 +420,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         inputs: HashSet<String>,
         cpp: bool,
         target: Option<&str>,
+        pointer_width: Option<u32>,
     ) -> Self {
         Ctx {
             tu,
@@ -409,16 +428,23 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             cpp,
             x86_64: target.map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64-")),
             apple: target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")),
-            itanium: target.is_some_and(|t| {
-                matches!(t.split('-').next(), Some("x86_64" | "aarch64" | "arm64"))
-                    && (t == FULLRUST
-                        || t.split('-').any(|part| {
-                            part == "linux"
-                                || part.starts_with("darwin")
-                                || part.starts_with("macos")
-                                || part.starts_with("freebsd")
-                        }))
-            }),
+            itanium: pointer_width == Some(64)
+                && target.is_some_and(|t| {
+                    matches!(t.split('-').next(), Some("x86_64" | "aarch64" | "arm64"))
+                        && !t.contains("android")
+                        && (t == FULLRUST
+                            || t.split('-').any(|part| {
+                                part == "linux"
+                                    || part.starts_with("darwin")
+                                    || part.starts_with("macos")
+                                    || part.starts_with("freebsd")
+                            }))
+                })
+                && !opts.clang_args.iter().any(|arg| {
+                    arg.starts_with("-fc++-abi=")
+                        || arg.starts_with("-fptrauth")
+                        || arg == "-fapple-kext"
+                }),
             selected: inputs,
             input_stems: opts
                 .headers
@@ -704,12 +730,37 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         macros
     }
 
-    /// Adds the public members of a C++ class definition: static and
-    /// non-virtual member functions, static variables, constructors (except
-    /// copy and move ones, and for abstract classes) and the destructor.
+    /// Adds public members and counts every virtual entry in declaration
+    /// order, including inaccessible, filtered and unsupported functions.
     fn add_members(&mut self, class: Cursor<'tu>) {
         let abstract_class = class.is_abstract();
-        for m in class.children() {
+        let children = class.children();
+        let unsupported = if !self.itanium {
+            Some("unsupported C++ vtable ABI")
+        } else if self
+            .opts
+            .clang_args
+            .iter()
+            .any(|a| a == "-fexperimental-relative-c++-abi-vtables")
+        {
+            Some("relative vtables are unsupported")
+        } else if children
+            .iter()
+            .any(|c| c.kind() == clang::CXX_BASE_SPECIFIER)
+        {
+            Some("inherited vtable layout is unsupported")
+        } else {
+            None
+        };
+        let mut next_slot = 0;
+        for m in children {
+            let slot = next_slot;
+            let virtual_member = m.is_virtual_method();
+            if virtual_member {
+                // The Itanium ABI reserves complete and deleting destructor
+                // entries. Drop uses the complete-object symbol directly.
+                next_slot += if m.kind() == clang::DESTRUCTOR { 2 } else { 1 };
+            }
             if !m.is_public() || !self.name_allowed(&qualified_name(m)) {
                 continue;
             }
@@ -717,14 +768,28 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                 self.collect_asm_label(m);
             }
             match m.kind() {
-                clang::CXX_METHOD if !m.is_virtual_method() => self.add_function(m),
+                clang::CXX_METHOD if virtual_member => {
+                    if let Some(reason) = unsupported {
+                        self.warn(format!(
+                            "skipped virtual method `{}`: {reason}",
+                            qualified_name(m)
+                        ));
+                    } else {
+                        self.add_callable(m, Some(slot));
+                    }
+                }
+                clang::CXX_METHOD => self.add_function(m),
                 clang::CONSTRUCTOR if !abstract_class && !m.is_copy_or_move_constructor() => {
                     self.add_function(m)
                 }
-                clang::DESTRUCTOR if !m.is_virtual_method() || !abstract_class => {
-                    self.add_function(m)
-                }
+                clang::DESTRUCTOR if !virtual_member || !abstract_class => self.add_function(m),
                 clang::VAR_DECL => self.add_var(m),
+                _ if virtual_member && m.kind() != clang::DESTRUCTOR => {
+                    self.warn(format!(
+                        "skipped unsupported virtual member `{}`",
+                        qualified_name(m)
+                    ));
+                }
                 _ => {}
             }
         }
@@ -770,11 +835,24 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
     }
 
     fn add_function(&mut self, c: Cursor<'tu>) {
-        if c.linkage() != clang::LINKAGE_EXTERNAL || c.is_definition() || c.is_deleted() {
+        self.add_callable(c, None);
+    }
+
+    fn add_callable(&mut self, c: Cursor<'tu>, slot: Option<u32>) {
+        if c.linkage() != clang::LINKAGE_EXTERNAL || c.is_deleted() {
             return;
         }
-        let Some((mut name, link_name)) = self.symbol_names(c) else {
-            return;
+        let (mut name, link_name) = if slot.is_some() {
+            // A virtual call needs neither an export nor a mangled name.
+            (scoped_name(c), None)
+        } else {
+            if c.is_definition() || (self.cpp && c.is_inline()) {
+                return;
+            }
+            let Some(names) = self.symbol_names(c) else {
+                return;
+            };
+            names
         };
         let member_kind = match c.kind() {
             clang::CXX_METHOD if !c.is_static_method() => Some(MemberKind::Method),
@@ -787,13 +865,8 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             Some(MemberKind::Destructor) => name = scope_prefix(c) + "destroy",
             _ => {}
         }
-        // C++ inline functions are only exported if the library happens to
-        // use them out of line.
-        if self.cpp && c.is_inline() {
-            return;
-        }
         let symbol = link_name.clone().unwrap_or_else(|| name.clone());
-        if self.func_names.contains(&symbol) {
+        if slot.is_none() && self.func_names.contains(&symbol) {
             return;
         }
         let ty = c.cursor_type();
@@ -834,7 +907,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         // ignoring it is compatible.
         let ret = self.convert(c.result_type(), true);
         let mut doc = c.comment();
-        if self.cpp && link_name.is_some() {
+        if self.cpp && (link_name.is_some() || slot.is_some()) {
             let sig = format!("C++: `{}`", qualified_name(c));
             doc = Some(match doc {
                 Some(d) => format!("{d}\n\n{sig}"),
@@ -864,9 +937,18 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             ));
             return;
         }
-        self.func_names.insert(symbol);
         let key = self.key(c);
-        self.funcs.push((key, Item::Function(f)));
+        if let Some(slot) = slot {
+            if variadic || f.params.len() > 12 || !matches!(abi, Abi::C | Abi::CUnwind) {
+                self.warn(format!("skipped virtual method `{name}`: requires a non-variadic C ABI with at most 11 explicit arguments"));
+                return;
+            }
+            self.funcs
+                .push((key, Item::VirtualMethod { function: f, slot }));
+        } else {
+            self.func_names.insert(symbol);
+            self.funcs.push((key, Item::Function(f)));
+        }
     }
 
     fn add_var(&mut self, c: Cursor<'tu>) {
@@ -1016,7 +1098,9 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         let trivial = def.children().into_iter().all(|c| match c.kind() {
             clang::CXX_BASE_SPECIFIER | clang::DESTRUCTOR => false,
             clang::CONSTRUCTOR => !c.is_copy_or_move_constructor(),
-            clang::CXX_METHOD => !c.is_virtual_method(),
+            // This includes conversion operators, whose cursor kind is
+            // distinct from CXX_METHOD even when they are virtual.
+            _ if c.is_virtual_method() => false,
             clang::FIELD_DECL => {
                 let mut t = desugar(c.cursor_type());
                 while matches!(
@@ -1038,7 +1122,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
     fn name_overloads(&mut self) {
         let mut count: HashMap<String, usize> = HashMap::new();
         for (_, item) in &self.funcs {
-            if let Item::Function(f) = item {
+            if let Item::Function(f) | Item::VirtualMethod { function: f, .. } = item {
                 *count.entry(f.name.clone()).or_default() += 1;
             }
         }
@@ -1046,13 +1130,19 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             .funcs
             .iter()
             .filter_map(|(_, i)| match i {
-                Item::Function(f) if count[&f.name] == 1 => Some(f.name.clone()),
+                Item::Function(f) | Item::VirtualMethod { function: f, .. }
+                    if count[&f.name] == 1 =>
+                {
+                    Some(f.name.clone())
+                }
                 Item::Var(v) => Some(v.name.clone()),
                 _ => None,
             })
             .collect();
         for (_, item) in &mut self.funcs {
-            let Item::Function(f) = item else { continue };
+            let (Item::Function(f) | Item::VirtualMethod { function: f, .. }) = item else {
+                continue;
+            };
             if count[&f.name] == 1 {
                 continue;
             }
@@ -1526,7 +1616,7 @@ fn check_value_types(header: &mut Header, warnings: &mut Vec<String>) {
         let check = |ty| invalid_type(ty, &opaque, &skipped, true);
         let (name, bad) = match item {
             Item::Typedef(t) => return !skipped.contains(&t.name),
-            Item::Function(f) => (
+            Item::Function(f) | Item::VirtualMethod { function: f, .. } => (
                 &f.name,
                 f.params
                     .iter()

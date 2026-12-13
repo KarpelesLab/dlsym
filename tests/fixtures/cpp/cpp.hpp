@@ -27,6 +27,19 @@ template<class T> struct Value {
     explicit Value(T x) : data(x) {}
 };
 CPP_API Value<double> doubled(Value<double> input) noexcept;
+
+// The concrete implementations are private to the library. The private
+// method and both destructor entries precede the public method slots.
+class Operation {
+    virtual int reserved() const noexcept { return -1; }
+public:
+    virtual ~Operation() = default;
+    virtual int evaluate(int x) const noexcept = 0;
+    virtual void shift(int amount) = 0;
+    virtual int twice(int x) const noexcept { return 2 * evaluate(x); }
+};
+CPP_API Operation *make_operation(bool multiply);
+CPP_API void free_operation(Operation *op) noexcept;
 #endif
 
 enum class shape { circle = 1, square = 4 };
@@ -66,6 +79,10 @@ public:
     void add(int n);
     int add(int a, int b);
     static int live() noexcept;
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+    virtual int doubled() const noexcept { return *value * 2; }
+    virtual void set(int n) noexcept { *value = n; }
+#endif
 
 private:
     int *value;

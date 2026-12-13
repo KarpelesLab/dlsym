@@ -5,6 +5,21 @@ namespace geo {
 Pair<int> swap_pair(Pair<int> p) noexcept { return {p.y, p.x}; }
 #if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
 Value<double> doubled(Value<double> input) noexcept { return Value<double>(input.data * 2); }
+
+// The interface is a secondary base. The vtable contains thunks that
+// adjust the Operation subobject pointer to the implementation.
+struct Other { virtual ~Other() = default; int unused = 0; };
+template<bool Multiply> class Concrete final : public Other, public Operation {
+    int value = 3;
+public:
+    int evaluate(int x) const noexcept override { return Multiply ? x * value : x + value; }
+    void shift(int amount) override { value += amount; }
+};
+Operation *make_operation(bool multiply) {
+    if (multiply) return new Concrete<true>();
+    return new Concrete<false>();
+}
+void free_operation(Operation *op) noexcept { delete op; }
 #endif
 
 int add(int a, int b) noexcept { return a + b; }

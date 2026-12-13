@@ -229,10 +229,89 @@ impl Emitter<'_> {
         }
     }
 
+    /// Dynamic calls have no entry in library! and need no exported symbol.
+    /// The signature includes the receiver so that both ordinary functions
+    /// and adjustment thunks receive the original base-subobject address.
+    fn virtual_methods(&mut self, header: &Header, opts: &Options) {
+        let mut methods = String::new();
+        for item in &header.items {
+            let Item::VirtualMethod { function: f, slot } = item else {
+                continue;
+            };
+            let name = ident(&f.name);
+            if opts.safe.iter().any(|p| glob(p, &f.name)) {
+                self.warn(format!(
+                    "ignored safe annotation for virtual `{name}`: the receiver must be valid"
+                ));
+            }
+            if opts.optional.iter().any(|p| glob(p, &f.name)) {
+                self.warn(format!(
+                    "ignored optional annotation for virtual `{name}`: no symbol is loaded"
+                ));
+            }
+            let mut params = String::new();
+            let mut args = Vec::new();
+            let mut types = Vec::new();
+            let mut used = HashSet::from([
+                "__table".to_owned(),
+                "__entry".to_owned(),
+                "__method".to_owned(),
+            ]);
+            for (i, p) in f.params.iter().enumerate() {
+                let ty = rust_type(&p.ty);
+                let mut arg = p
+                    .name
+                    .as_deref()
+                    .map(ident)
+                    .unwrap_or_else(|| format!("arg{i}"));
+                while !used.insert(arg.clone()) {
+                    arg.push('_');
+                }
+                let _ = write!(params, ", {arg}: {ty}");
+                args.push(arg);
+                types.push(ty);
+            }
+            let args = args.join(", ");
+            let ret = rust_type(&f.ret);
+            let abi = f.abi.as_str();
+            let signature = format!("unsafe extern \"{abi}\" fn({}) -> {ret}", types.join(", "));
+            let _ = writeln!(
+                methods,
+                "    /// Calls virtual method `{name}` through vtable slot {slot}.\n    \
+                 ///\n    \
+                 /// # Safety\n    \
+                 ///\n    \
+                 /// `this` must point to a live, fully constructed receiver of the declared\n    \
+                 /// type, or that base subobject of a derived instance. Its library must\n    \
+                 /// remain loaded and use the same Itanium ABI with absolute vtable entries.\n    \
+                 /// Uphold the selected implementation's argument and aliasing requirements.\n    \
+                 #[allow(clippy::too_many_arguments)]\n    \
+                 pub unsafe fn {name}(&self{params}) -> ::dlsym::Result<{ret}> {{\n        \
+                     // SAFETY: the primary vptr is at offset zero, even for a packed class.\n        \
+                     let __table = unsafe {{ this.cast::<*const {signature}>().read_unaligned() }};\n        \
+                     // SAFETY: the receiver's vtable contains this signature at the declared slot.\n        \
+                     let __entry = unsafe {{ __table.add({slot}).read() }};\n        \
+                     // SAFETY: the implementation belongs to the live foreign library.\n        \
+                     let __method = unsafe {{ ::dlsym::Bindings::library(self).wrap(__entry) }}?;\n        \
+                     // SAFETY: the caller upholds the selected method's preconditions.\n        \
+                     ::core::result::Result::Ok(unsafe {{ __method.call(({args},)) }})\n    \
+                 }}\n"
+            );
+        }
+        if !methods.is_empty() {
+            let _ = writeln!(
+                self.out,
+                "\nimpl {} {{\n{methods}}}",
+                ident(&opts.struct_name)
+            );
+        }
+    }
+
     /// Emits RAII wrappers for C++ classes with a bound destructor and
     /// constructors: the object is allocated by Rust, constructed in place,
     /// never moved, and destroyed and freed when the wrapper is dropped.
     pub(super) fn objects(&mut self, header: &Header, opts: &Options) {
+        self.virtual_methods(header, opts);
         let lib = ident(&opts.struct_name);
         let mut types: HashSet<String> = header
             .items
@@ -439,15 +518,19 @@ impl Emitter<'_> {
             "drop",
             "fmt",
         ];
-        let candidates: Vec<(&Function, bool)> = header
+        let candidates: Vec<(&Function, bool, bool)> = header
             .items
             .iter()
             .filter_map(|i| match i {
-                Item::Function(f)
+                Item::Function(f) | Item::VirtualMethod { function: f, .. }
                     if !f.variadic && f.name != o.free && !o.constructors.contains(&f.name) =>
                 {
                     let first = f.params.first()?;
-                    Some((f, self.handle_param(&first.ty, &o.type_name)?))
+                    Some((
+                        f,
+                        self.handle_param(&first.ty, &o.type_name)?,
+                        matches!(i, Item::VirtualMethod { .. }),
+                    ))
                 }
                 _ => None,
             })
@@ -455,7 +538,7 @@ impl Emitter<'_> {
         let prefix = format!("{}_", o.type_name);
         let short: Vec<Option<&str>> = candidates
             .iter()
-            .map(|(f, _)| {
+            .map(|(f, ..)| {
                 f.name
                     .strip_prefix(&prefix)
                     .filter(|s| !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()))
@@ -466,13 +549,13 @@ impl Emitter<'_> {
             used.insert("close");
         }
         let mut methods = String::new();
-        for (i, (f, is_const)) in candidates.iter().enumerate() {
+        for (i, &(f, is_const, virtual_method)) in candidates.iter().enumerate() {
             // Short names that clash with another function's name (full or
             // short) or a wrapper method keep the full name.
             let name = match short[i] {
                 Some(s)
                     if !used.contains(s)
-                        && !candidates.iter().any(|(g, _)| g.name == s)
+                        && !candidates.iter().any(|(g, ..)| g.name == s)
                         && short.iter().filter(|t| **t == Some(s)).count() == 1 =>
                 {
                     s
@@ -482,7 +565,12 @@ impl Emitter<'_> {
             if !used.insert(name) {
                 continue;
             }
-            let w = Wrap::find(&opts.wraps, &f.name).unwrap_or_default();
+            let wrap = Wrap::find(&opts.wraps, &f.name);
+            if virtual_method && wrap.is_some() {
+                self.warn(format!("skipped method `{wrapper}::{name}`: typed conversions on virtual calls are unsupported"));
+                continue;
+            }
+            let w = wrap.unwrap_or_default();
             let plan = match self.plan(f, 1, &w, opts, "self.lib") {
                 Ok(p) => p,
                 Err(why) => {
@@ -490,8 +578,12 @@ impl Emitter<'_> {
                     continue;
                 }
             };
-            let optional = opts.optional.iter().any(|p| glob(p, &f.name));
-            let ret = Self::wrapper_ret(&plan, optional);
+            let optional = !virtual_method && opts.optional.iter().any(|p| glob(p, &f.name));
+            let ret = if virtual_method {
+                format!(" -> ::dlsym::Result<{}>", rust_type(&f.ret))
+            } else {
+                Self::wrapper_ret(&plan, optional)
+            };
             let call = format!(
                 "self.lib.{}(self.raw{})",
                 ident(&f.name),
@@ -501,14 +593,14 @@ impl Emitter<'_> {
                     .collect::<String>()
             );
             let params = &plan.params;
-            let receiver = if *is_const { "&self" } else { "&mut self" };
+            let receiver = if is_const { "&self" } else { "&mut self" };
             let _ = writeln!(
                 methods,
                 "    /// Calls [`{0}`]({1}::{0}) on this handle.",
                 ident(&f.name),
                 ident(&opts.struct_name)
             );
-            let raw_safe = opts.safe.iter().any(|p| glob(p, &f.name));
+            let raw_safe = !virtual_method && opts.safe.iter().any(|p| glob(p, &f.name));
             let body = Self::wrapper_body(&plan, &call, optional, !raw_safe);
             if !plan.callbacks
                 && (raw_safe || w.safe || opts.safe_handle.iter().any(|p| glob(p, &f.name)))

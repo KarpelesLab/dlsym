@@ -456,3 +456,122 @@ fn cpp_templates_require_concrete_trivially_copyable_fields() {
         );
     }
 }
+
+#[test]
+fn virtual_slots_include_filtered_methods_and_both_destructors() {
+    use dlsym::codegen::{
+        emit,
+        ir::{Abi, Item},
+    };
+    let mut opts = header(
+        "virtual.hpp",
+        r#"
+        class Device {
+            virtual int secret() const = 0;
+        public:
+            virtual ~Device() = default;
+            virtual operator bool() const = 0;
+            virtual int filtered() const = 0;
+            virtual int unsupported(int, ...) = 0;
+            virtual long double unsupported_result() = 0;
+            virtual int read(int) const noexcept = 0;
+            virtual int read(double x) { return int(x); }
+        };
+        class Derived : public Device {
+        public:
+            int read(int) const noexcept override;
+        };
+        "#,
+    );
+    opts.target = Some("x86_64-unknown-linux-gnu".into());
+    opts.allow = ["Device::read", "Device::unsupported*", "Derived::read"]
+        .map(str::to_owned)
+        .into();
+    opts.clang_args.push("-nostdinc".into());
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    let methods: Vec<_> = parsed
+        .header
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => panic!("unexpected symbol {}", f.name),
+            Item::VirtualMethod { function: f, slot } => Some((f.name.as_str(), *slot, f.abi)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("Device_read_int_const", 7, Abi::C),
+            ("Device_read_double", 8, Abi::CUnwind)
+        ]
+    );
+    for warning in [
+        "inherited vtable",
+        "Device_unsupported",
+        "Device_unsupported_result",
+    ] {
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains(warning)),
+            "{:?}",
+            parsed.warnings
+        );
+    }
+    let mut emit = emit::Options::default();
+    emit.struct_name = "Api".into();
+    emit.safe.push("*".into());
+    emit.optional.push("*".into());
+    let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit);
+    assert!(code.contains("pub unsafe fn Device_read_int_const(&self, this: *const Device"));
+    assert!(code.contains("__table.add(7)"));
+    assert!(code.contains("::dlsym::Bindings::library(self).wrap(__entry)"));
+    assert!(!code.contains("link_name"));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("ignored safe annotation"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("ignored optional annotation"))
+    );
+
+    for (target, flags, reason) in [
+        (
+            "x86_64-pc-windows-msvc",
+            vec![],
+            "unsupported C++ vtable ABI",
+        ),
+        (
+            "i686-unknown-linux-gnu",
+            vec![],
+            "unsupported C++ vtable ABI",
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            vec!["-fexperimental-relative-c++-abi-vtables".into()],
+            "relative vtables",
+        ),
+    ] {
+        opts.target = Some(target.into());
+        opts.clang_args = flags;
+        let Some(parsed) = parse_header(&opts) else {
+            return;
+        };
+        assert!(
+            !parsed
+                .header
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::VirtualMethod { .. }))
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains(reason)),
+            "{:?}",
+            parsed.warnings
+        );
+    }
+}
