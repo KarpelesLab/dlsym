@@ -195,7 +195,7 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     ctx.warnings = warnings;
     let top = ctx.top_level();
     let headers = ctx.select_files(&top);
-    ctx.name_types(&top);
+    ctx.collect_names(&top);
     let macros = ctx.roots(&top);
     ctx.finish_records();
     ctx.name_overloads();
@@ -322,6 +322,8 @@ struct Ctx<'tu, 'o> {
     file_rank: HashMap<String, usize>,
     /// Rust names for tag declarations, by USR.
     tag_names: HashMap<String, String>,
+    /// Explicit linker names, which can first appear on a redeclaration.
+    asm_labels: HashMap<String, String>,
     /// Typedef names, mapped to the USR of the tag they alias (if any).
     typedef_targets: HashMap<String, Option<String>>,
     records: HashMap<String, RecordReq<'tu>>,
@@ -371,6 +373,7 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             canon: HashMap::new(),
             file_rank: HashMap::new(),
             tag_names: HashMap::new(),
+            asm_labels: HashMap::new(),
             typedef_targets: HashMap::new(),
             records: HashMap::new(),
             record_work: Vec::new(),
@@ -500,10 +503,27 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             })
     }
 
-    /// Assigns names to anonymous tags declared through a typedef, and
-    /// records which tag each typedef aliases (to detect name clashes).
-    fn name_types(&mut self, top: &[Cursor<'tu>]) {
+    fn collect_asm_label(&mut self, c: Cursor<'tu>) {
+        if let Some(label) = c
+            .children()
+            .into_iter()
+            .find(|a| a.kind() == clang::ASM_LABEL_ATTR)
+        {
+            self.asm_labels
+                .insert(c.canonical().usr(), label.spelling());
+        }
+    }
+
+    /// Collects asm labels and typedef aliases before visiting uses. A
+    /// redeclaration can supply the linker name for an earlier prototype.
+    fn collect_names(&mut self, top: &[Cursor<'tu>]) {
         for c in top {
+            if matches!(c.kind(), clang::FUNCTION_DECL | clang::VAR_DECL)
+                && c.linkage() == clang::LINKAGE_EXTERNAL
+                && self.is_selected(*c)
+            {
+                self.collect_asm_label(*c);
+            }
             if !matches!(c.kind(), clang::TYPEDEF_DECL | clang::TYPE_ALIAS_DECL) {
                 continue;
             }
@@ -632,6 +652,9 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             if !m.is_public() || !self.name_allowed(&qualified_name(m)) {
                 continue;
             }
+            if matches!(m.kind(), clang::CXX_METHOD | clang::VAR_DECL) {
+                self.collect_asm_label(m);
+            }
             match m.kind() {
                 clang::CXX_METHOD if !m.is_virtual_method() => self.add_function(m),
                 clang::CONSTRUCTOR if !abstract_class && !m.is_copy_or_move_constructor() => {
@@ -653,17 +676,13 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
         let mut mangled = c.mangling();
         // An explicit asm label overrides both normal C decoration and
         // C++ mangling. On Mach-O dlsym omits the assembler's leading '_'.
-        if mangled.as_deref() != Some(&spelling)
-            && let Some(attr) = c
-                .children()
-                .into_iter()
-                .find(|a| a.kind() == clang::ASM_LABEL_ATTR)
+        if !self.asm_labels.is_empty()
+            && let Some(label) = self.asm_labels.get(&c.canonical().usr())
         {
-            let label = attr.spelling();
             let symbol = if self.apple {
-                label.strip_prefix('_').unwrap_or(&label)
+                label.strip_prefix('_').unwrap_or(label)
             } else {
-                &label
+                label
             };
             return Some((rust, Some(symbol.to_owned())));
         }

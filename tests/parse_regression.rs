@@ -220,13 +220,16 @@ fn explicit_asm_labels_are_c_link_names() {
     let opts = header(
         "alias.h",
         r#"
+        extern int remapped(int n);
         extern int remapped(int n) __asm__("remapped64");
+        extern int counter;
         extern int counter __asm__("real_counter");
     "#,
     );
     let Some(parsed) = parse_header(&opts) else {
         return;
     };
+    assert_eq!(parsed.header.items.len(), 2, "{:?}", parsed.header.items);
     assert!(
         parsed
             .header
