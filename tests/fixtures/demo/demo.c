@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 
 DEMO_API const int demo_const_global = 1234;
@@ -13,7 +14,11 @@ DEMO_API const char *const demo_names[] = {"alpha", "beta", NULL};
 
 struct demo_handle { int value; };
 
-int demo_add(int a, int b) { demo_counter++; return a + b; }
+/* Safe bindings can run on different threads and receive any pair of ints. */
+int demo_add(int a, int b) {
+    __atomic_fetch_add(&demo_counter, 1, __ATOMIC_RELAXED);
+    return (int)((unsigned)a + (unsigned)b);
+}
 
 demo_point demo_point_add(demo_point a, demo_point b) {
     demo_point p = {a.x + b.x, a.y + b.y};
@@ -29,7 +34,7 @@ int demo_area(const demo_rect *r) { return r->size.x * r->size.y; }
 
 demo_handle *demo_handle_new(int value) {
     demo_handle *h = malloc(sizeof *h);
-    h->value = value;
+    if (h) h->value = value;
     return h;
 }
 
@@ -37,7 +42,7 @@ int demo_handle_get(const demo_handle *h) { return h->value; }
 void demo_handle_set(demo_handle *h, int value) { h->value = value; }
 int demo_handle_free(demo_handle *h) {
     int status = h->value < 0 ? -1 : 0;
-    demo_freed++;
+    __atomic_fetch_add(&demo_freed, 1, __ATOMIC_RELAXED);
     free(h);
     return status;
 }
@@ -140,7 +145,7 @@ size_t demo_pair(const int *a, const int *b, size_t len) {
 const unsigned char *demo_byte_name(const unsigned char *name) {
     return name ? (const unsigned char *)"named" : NULL;
 }
-int demo_checked(int x) { return x < 0 ? -22 : x * 2; }
+int demo_checked(int x) { return x < 0 || x > INT_MAX / 2 ? -22 : x * 2; }
 int demo_fail_errno(int code) {
     errno = code;
     return -1;
@@ -152,5 +157,5 @@ int demo_handle_label(const demo_handle *h, char *buf, size_t len) {
 int demo_greet(const char *name) { return name ? (int)strlen(name) : -1; }
 int demo_handle_open(int value, demo_handle **out) {
     *out = demo_handle_new(value);
-    return value < 0 ? -1 : 0;
+    return value < 0 || !*out ? -1 : 0;
 }

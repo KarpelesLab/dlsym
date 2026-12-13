@@ -27,7 +27,7 @@ unsafe extern "C" fn triple(user: *mut c_void, value: c_int) -> c_int {
 
 fn main() {
     let path = std::env::args().nth(1).expect("library path");
-    // SAFETY: the fixture library is trusted.
+    // SAFETY: the fixture is trusted and built from the bound header.
     let d = unsafe { Demo::open(&path) }.expect("load demo library");
 
     // Constants from #defines.
@@ -201,6 +201,8 @@ fn main() {
     assert_eq!(d.demo_byte_name_rs(None), None);
     assert_eq!(d.demo_checked_rs(5), Ok(10));
     assert_eq!(d.demo_checked_rs(-1), Err(-22));
+    assert_eq!(d.demo_checked_rs(c_int::MAX), Err(-22));
+    assert_eq!(d.demo_add_ten(c_int::MAX), c_int::MAX.wrapping_add(10));
     if cfg!(unix) {
         // Windows: the test library may use another C runtime (and errno).
         let err = d.demo_fail_errno_rs(2).unwrap_err();
