@@ -296,6 +296,17 @@ const CHILD_VISIT_CONTINUE: c_int = 1;
 const TU_DETAILED_PREPROCESSING_RECORD: c_uint = 0x01;
 const TU_SKIP_FUNCTION_BODIES: c_uint = 0x40;
 
+unsafe extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: *mut c_void) -> c_int {
+    // SAFETY: `data` is the `Vec` passed by `Cursor::children`, exclusively borrowed
+    // for the duration of `clang_visitChildren`.
+    unsafe { (*data.cast::<Vec<CXCursor>>()).push(cursor) };
+    CHILD_VISIT_CONTINUE
+}
+
+// Like libclang, the callback must stay live across translation units.
+#[cfg(target_os = "fullrust")]
+static VISITOR: OnceLock<dldota::Callback<'static, CXVisitor>> = OnceLock::new();
+
 /// The process-wide libclang, loaded on first use and never unloaded.
 ///
 /// libclang is not safe to unload: on Windows it leaves threads and
@@ -311,6 +322,14 @@ pub(crate) fn load(explicit: Option<&Path>) -> Result<&'static LibClang, String>
         return Ok(lib);
     }
     let lib = find(explicit)?;
+    #[cfg(target_os = "fullrust")]
+    {
+        let ctx = crate::os::fullrust::context().map_err(|e| e.to_string())?;
+        // SAFETY: the visitor is an extern "C" function. The callback
+        // restores the host thread pointer before touching the Rust Vec.
+        let callback = unsafe { ctx.callback(visit as CXVisitor) }.map_err(|e| e.to_string())?;
+        VISITOR.get_or_init(|| callback);
+    }
     Ok(LIBCLANG.get_or_init(|| lib))
 }
 
@@ -710,16 +729,8 @@ impl<'tu> Cursor<'tu> {
     }
 
     pub(crate) fn children(self) -> Vec<Cursor<'tu>> {
-        unsafe extern "C" fn visit(
-            cursor: CXCursor,
-            _parent: CXCursor,
-            data: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `data` is the `Vec` passed below, exclusively borrowed
-            // for the duration of `clang_visitChildren`.
-            unsafe { (*data.cast::<Vec<CXCursor>>()).push(cursor) };
-            CHILD_VISIT_CONTINUE
-        }
+        #[cfg(target_os = "fullrust")]
+        let visit = **VISITOR.get().expect("visitor initialized with libclang");
         let mut raw: Vec<CXCursor> = Vec::new();
         // SAFETY: see `kind`; `visit` matches `CXVisitor` and `raw`
         // outlives the call.

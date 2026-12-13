@@ -112,6 +112,15 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .executable // empty' build.json \
             | sed "s|^/src|$PWD|" > bins.txt
           test -s bins.txt
+      - name: Check for an ELF interpreter or shared dependencies
+        run: |
+          while read -r bin; do
+            readelf -l -d "$bin" > elf.txt
+            if grep -E 'INTERP|NEEDED' elf.txt; then
+              echo "Unexpected dynamic linkage in $bin"
+              exit 1
+            fi
+          done < bins.txt
       - name: Test against glibc
         run: |
           export DLSYM_GLIBC_FIXTURE="$RUNNER_TEMP/libdlsym_fixture.so"
