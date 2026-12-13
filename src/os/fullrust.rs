@@ -25,8 +25,7 @@
 //!   [`Library::path`](crate::Library::path) return `None`.
 //! - Only x86_64 is supported by [`dldota`] so far.
 
-use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
@@ -145,15 +144,14 @@ fn open_error(path: &OsStr, message: impl Into<String>) -> Error {
 }
 
 pub(crate) unsafe fn open(path: &OsStr, flags: c_int) -> Result<Handle> {
-    let cpath = CString::new(path.as_bytes()).map_err(|e| Error::InteriorNul {
-        position: e.nul_position(),
-    })?;
-    let foreign = Foreign::get().map_err(|m| open_error(path, m))?;
-    foreign
-        .ctx
-        .open_raw(Some(&cpath), OpenFlags(flags))
-        .map(Handle)
-        .map_err(|e| open_error(path, e.to_string()))
+    super::with_path(path, |cpath| {
+        let foreign = Foreign::get().map_err(|m| open_error(path, m))?;
+        foreign
+            .ctx
+            .open_raw(Some(cpath), OpenFlags(flags))
+            .map(Handle)
+            .map_err(|e| open_error(path, e.to_string()))
+    })
 }
 
 pub(crate) fn this() -> Result<Handle> {

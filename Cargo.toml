@@ -22,8 +22,9 @@ name = "dlsym-gen"
 path = "src/bin/dlsym-gen.rs"
 required-features = ["codegen"]
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+# Keep in sync with os::with_path. oscall currently supports these Unix targets.
+[target.'cfg(any(target_os = "macos", target_os = "fullrust", all(target_os = "linux", target_endian = "little", any(target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64"), target_arch = "arm", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64"))))'.dependencies]
+oscall = { version = "0.1.8", default-features = false, features = ["alloc"] }
 
 # fullrust (libc-free static Linux binaries) has no dynamic loader of its own:
 # dldota boots the system's.

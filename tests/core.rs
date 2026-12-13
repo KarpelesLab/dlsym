@@ -299,3 +299,24 @@ fn foreign_errno() {
     const EBADF: i32 = 9;
     assert_eq!(dlsym::__private::errno_error().raw_os_error(), Some(EBADF));
 }
+
+#[test]
+fn path_conversion_preserves_errors() {
+    // SAFETY: these paths either contain a NUL or do not exist.
+    let bad = unsafe { Library::open("bad\0name") }.unwrap_err();
+    assert!(matches!(bad, Error::InteriorNul { position: 3 }));
+    let long = "dlsym-missing".repeat(60);
+    // SAFETY: this library does not exist.
+    let err = unsafe { Library::open(&long) }.unwrap_err();
+    assert!(matches!(err, Error::Open { path, .. } if path == std::ffi::OsStr::new(&long)));
+}
+
+#[cfg(any(unix, target_os = "fullrust"))]
+#[test]
+fn non_unicode_library_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::OsStr::from_bytes(b"dlsym-missing-\xff.so");
+    // SAFETY: this library does not exist.
+    let err = unsafe { Library::open(name) }.unwrap_err();
+    assert!(matches!(err, Error::Open {path, ..} if path == name));
+}

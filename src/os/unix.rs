@@ -1,13 +1,15 @@
 //! Unix-specific functionality (`dlopen` and friends).
 
-use std::ffi::{CStr, CString, OsStr, c_int, c_void};
+mod dlfcn;
+
+use std::ffi::{CStr, OsStr, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr::NonNull;
 
 use super::Lookup;
 use crate::{Error, Library, Result};
 
-pub(crate) const DEFAULT_FLAGS: c_int = libc::RTLD_NOW | libc::RTLD_LOCAL;
+pub(crate) const DEFAULT_FLAGS: c_int = dlfcn::RTLD_NOW | dlfcn::RTLD_LOCAL;
 
 /// Options for opening a library with `dlopen`.
 ///
@@ -54,14 +56,14 @@ impl OpenOptions {
     /// A symbol that then fails to resolve aborts the process when called,
     /// rather than making `open` fail.
     pub fn lazy(&mut self, lazy: bool) -> &mut Self {
-        self.set(libc::RTLD_NOW, !lazy).set(libc::RTLD_LAZY, lazy)
+        self.set(dlfcn::RTLD_NOW, !lazy).set(dlfcn::RTLD_LAZY, lazy)
     }
 
     /// Makes the library's symbols available to libraries loaded later
     /// (`RTLD_GLOBAL`) instead of keeping them private (`RTLD_LOCAL`).
     pub fn global(&mut self, global: bool) -> &mut Self {
-        self.set(libc::RTLD_LOCAL, !global)
-            .set(libc::RTLD_GLOBAL, global)
+        self.set(dlfcn::RTLD_LOCAL, !global)
+            .set(dlfcn::RTLD_GLOBAL, global)
     }
 
     /// Never unloads the library, even once every handle is closed
@@ -69,21 +71,21 @@ impl OpenOptions {
     /// e.g. ones that register thread-local destructors.
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     pub fn no_delete(&mut self, no_delete: bool) -> &mut Self {
-        self.set(libc::RTLD_NODELETE, no_delete)
+        self.set(dlfcn::RTLD_NODELETE, no_delete)
     }
 
     /// Only succeeds if the library is already loaded (`RTLD_NOLOAD`), in
     /// which case its reference count is incremented.
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     pub fn no_load(&mut self, no_load: bool) -> &mut Self {
-        self.set(libc::RTLD_NOLOAD, no_load)
+        self.set(dlfcn::RTLD_NOLOAD, no_load)
     }
 
     /// Prefers the library's own symbols over global ones with the same name
     /// (`RTLD_DEEPBIND`, glibc only).
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub fn deep_bind(&mut self, deep_bind: bool) -> &mut Self {
-        self.set(libc::RTLD_DEEPBIND, deep_bind)
+        self.set(dlfcn::RTLD_DEEPBIND, deep_bind)
     }
 
     /// Replaces all flags with a raw `dlopen` flag set.
@@ -132,7 +134,7 @@ impl LibraryExt for Library {
         take_error();
         // SAFETY: the handle is live and both names are valid C strings.
         let addr =
-            unsafe { libc::dlvsym(self.handle().0.as_ptr(), name.as_ptr(), version.as_ptr()) };
+            unsafe { dlfcn::dlvsym(self.handle().0.as_ptr(), name.as_ptr(), version.as_ptr()) };
         let lookup = match (addr.is_null(), take_error()) {
             (true, Some(message)) => Lookup::NotFound(message),
             _ => Lookup::Found(addr),
@@ -154,7 +156,7 @@ unsafe impl Sync for Handle {}
 /// Takes the pending `dlerror` message for the current thread, if any.
 fn take_error() -> Option<String> {
     // SAFETY: `dlerror` has no preconditions.
-    let msg = unsafe { libc::dlerror() };
+    let msg = unsafe { dlfcn::dlerror() };
     if msg.is_null() {
         return None;
     }
@@ -171,17 +173,16 @@ unsafe fn raw_open(path: Option<&CStr>, flags: c_int) -> Option<Handle> {
     let ptr = path.map_or(std::ptr::null(), CStr::as_ptr);
     // SAFETY: `ptr` is null or a valid C string; running the library's
     // initialisers is the caller's responsibility.
-    NonNull::new(unsafe { libc::dlopen(ptr, flags) }).map(Handle)
+    NonNull::new(unsafe { dlfcn::dlopen(ptr, flags) }).map(Handle)
 }
 
 pub(crate) unsafe fn open(path: &OsStr, flags: c_int) -> Result<Handle> {
-    let cpath = CString::new(path.as_bytes()).map_err(|e| Error::InteriorNul {
-        position: e.nul_position(),
-    })?;
-    // SAFETY: forwarded to the caller.
-    unsafe { raw_open(Some(&cpath), flags) }.ok_or_else(|| Error::Open {
-        path: path.to_owned(),
-        message: take_error().unwrap_or_else(|| "unknown error".into()),
+    super::with_path(path, |cpath| {
+        // SAFETY: forwarded to the caller.
+        unsafe { raw_open(Some(cpath), flags) }.ok_or_else(|| Error::Open {
+            path: path.to_owned(),
+            message: take_error().unwrap_or_else(|| "unknown error".into()),
+        })
     })
 }
 
@@ -199,7 +200,7 @@ pub(crate) fn lookup(handle: &Handle, name: &CStr, _function: bool) -> Lookup {
     // signal is `dlerror`. Clear any stale message first.
     take_error();
     // SAFETY: the handle is live and `name` is a valid C string.
-    let addr = unsafe { libc::dlsym(handle.0.as_ptr(), name.as_ptr()) };
+    let addr = unsafe { dlfcn::dlsym(handle.0.as_ptr(), name.as_ptr()) };
     if addr.is_null()
         && let Some(message) = take_error()
     {
@@ -211,7 +212,7 @@ pub(crate) fn lookup(handle: &Handle, name: &CStr, _function: bool) -> Lookup {
 pub(crate) fn close(handle: Handle) -> Result<()> {
     // SAFETY: the handle is live and ownership is consumed here, so it is
     // closed exactly once.
-    if unsafe { libc::dlclose(handle.0.as_ptr()) } == 0 {
+    if unsafe { dlfcn::dlclose(handle.0.as_ptr()) } == 0 {
         Ok(())
     } else {
         Err(Error::Close {
@@ -226,10 +227,10 @@ pub(crate) fn wrap(addr: NonNull<c_void>) -> Result<*mut c_void> {
 }
 
 pub(crate) fn address_info(addr: *const c_void) -> Option<crate::AddressInfo> {
-    // SAFETY: `Dl_info` is plain data; all-zero is a valid initial value.
-    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `DlInfo` is plain data; all-zero is a valid initial value.
+    let mut info: dlfcn::DlInfo = unsafe { std::mem::zeroed() };
     // SAFETY: `dladdr` only reads `addr` as a number and writes `info`.
-    if unsafe { libc::dladdr(addr, &mut info) } == 0 || info.dli_fname.is_null() {
+    if unsafe { dlfcn::dladdr(addr, &mut info) } == 0 || info.dli_fname.is_null() {
         return None;
     }
     // SAFETY: on success, `dli_fname` (checked above) is a valid C string
@@ -259,9 +260,9 @@ pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
     // SAFETY: the handle is live and `RTLD_DI_LINKMAP` writes a
     // `struct link_map *` into `map`.
     let rc = unsafe {
-        libc::dlinfo(
+        dlfcn::dlinfo(
             handle.0.as_ptr(),
-            libc::RTLD_DI_LINKMAP,
+            dlfcn::RTLD_DI_LINKMAP,
             (&raw mut map).cast(),
         )
     };
@@ -280,8 +281,7 @@ pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
     Some(std::ffi::OsStr::from_bytes(name.to_bytes()).into())
 }
 
-// dyld's image list, exported by libSystem. (The `libc` crate's
-// declarations are deprecated in favour of another crate.)
+// dyld's image list, exported by libSystem.
 #[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     fn _dyld_image_count() -> u32;
@@ -301,19 +301,19 @@ pub(crate) fn library_path(handle: &Handle) -> Option<std::path::PathBuf> {
             if name.is_null() {
                 continue;
             }
-            let h = libc::dlopen(name, libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+            let h = dlfcn::dlopen(name, dlfcn::RTLD_NOLOAD | dlfcn::RTLD_LAZY);
             if h.is_null() {
                 continue;
             }
-            libc::dlclose(h);
+            dlfcn::dlclose(h);
             if h == handle.0.as_ptr() {
                 return Some(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()).into());
             }
         }
         // `dlopen(NULL)` returns a special handle for the main program.
-        let main = libc::dlopen(std::ptr::null(), libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+        let main = dlfcn::dlopen(std::ptr::null(), dlfcn::RTLD_NOLOAD | dlfcn::RTLD_LAZY);
         if !main.is_null() {
-            libc::dlclose(main);
+            dlfcn::dlclose(main);
             if main == handle.0.as_ptr() {
                 return std::env::current_exe().ok();
             }
