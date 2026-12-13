@@ -25,11 +25,6 @@ pub enum Error {
         /// The requested symbol name.
         name: CString,
     },
-    /// A global lookup succeeded but the provider could not be retained.
-    Provider {
-        /// The loader's description of the failure.
-        message: String,
-    },
     /// The library could not be closed.
     Close {
         /// The loader's description of the failure.
@@ -43,6 +38,11 @@ pub enum Error {
     /// A function pointer could not be made callable by
     /// [`Library::wrap`](crate::Library::wrap).
     Wrap {
+        /// The loader's description of the failure.
+        message: String,
+    },
+    /// A global lookup succeeded but the provider could not be retained.
+    Provider {
         /// The loader's description of the failure.
         message: String,
     },
