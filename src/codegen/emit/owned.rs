@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use super::wrap::Plan;
 use super::{Emitter, Options, Owned, Wrap, camel_case, glob, ident, rust_type};
 use crate::codegen::ir::{Function, Header, Item, MemberKind, Type};
 
@@ -156,19 +157,10 @@ impl Emitter<'_> {
                     );
                     continue;
                 }
-                let w = ctor_wrap(&opts.wraps, ctor);
-                let plan = match self.plan(f, 0, &w, "self") {
-                    Ok(p) => p,
-                    Err(why) => {
-                        let _ = writeln!(self.out, "// `{ctor}`: annotations ignored: {why}");
-                        match self.plan(f, 0, &Wrap::default(), "self") {
-                            Ok(p) => p,
-                            Err(_) => continue,
-                        }
-                    }
+                let Some((plan, safe)) = self.ctor_plan(f, 0, opts, "self") else {
+                    continue;
                 };
                 let optional = opts.optional.iter().any(|p| glob(p, ctor));
-                let safe = w.safe || opts.safe.iter().any(|p| glob(p, ctor));
                 let call = format!(
                     "self.{}({}){}",
                     ident(ctor),
@@ -258,26 +250,11 @@ impl Emitter<'_> {
             let prefix = format!("{}_", r.name);
             for f in &ctors {
                 let method = f.name.strip_prefix(&prefix).unwrap_or(&f.name);
-                let w = ctor_wrap(&opts.wraps, &f.name);
-                let plan = match self.plan(f, 1, &w, "lib") {
-                    Ok(p) => p,
-                    Err(why) => {
-                        let _ =
-                            writeln!(ctor_fns, "    // `{}`: annotations ignored: {why}", f.name);
-                        match self.plan(f, 1, &Wrap::default(), "lib") {
-                            Ok(p) => p,
-                            Err(_) => continue,
-                        }
-                    }
+                let Some((plan, safe)) = self.ctor_plan(f, 1, opts, "lib") else {
+                    continue;
                 };
                 let (params, setup) = (&plan.params, &plan.setup);
                 let args: String = plan.args.iter().map(|a| format!(", {a}")).collect();
-                let safe = w.safe
-                    || opts
-                        .safe
-                        .iter()
-                        .chain(&opts.safe_handle)
-                        .any(|p| glob(p, &f.name));
                 let (qual, safety_doc) = if safe {
                     ("", "")
                 } else {
@@ -305,6 +282,9 @@ impl Emitter<'_> {
                     ident(&f.name),
                     ident(method),
                 );
+            }
+            if ctor_fns.is_empty() {
+                continue;
             }
             let _ = writeln!(
                 self.out,
@@ -356,11 +336,45 @@ impl Emitter<'_> {
         }
     }
 
+    /// Constructors return the owner, so only parameter conversions apply.
+    /// Discard a failed plan together with any promise about its safety.
+    fn ctor_plan(
+        &mut self,
+        f: &Function,
+        skip: usize,
+        opts: &Options,
+        lib: &str,
+    ) -> Option<(Plan, bool)> {
+        let w = Wrap::find(&opts.wraps, &f.name).unwrap_or_default();
+        if w.ret.is_some() || !w.outs.is_empty() {
+            self.warn(format!(
+                "skipped constructor `{}`: out= and ret= are unsupported on constructors",
+                f.name
+            ));
+            return None;
+        }
+        match self.plan(f, skip, &w, opts, lib) {
+            Ok(plan) => {
+                let safe = w.safe
+                    || opts.safe.iter().any(|p| glob(p, &f.name))
+                    || skip == 1 && opts.safe_handle.iter().any(|p| glob(p, &f.name));
+                Some((plan, safe))
+            }
+            Err(why) => {
+                self.warn(format!("skipped constructor `{}`: {why}", f.name));
+                None
+            }
+        }
+    }
+
     /// Whether a parameter of type `ty` takes an `owned` handle: `Some(true)`
     /// for `const T *`, `Some(false)` for `T *` or a pointer typedef.
     pub(super) fn handle_param(&self, ty: &Type, type_name: &str) -> Option<bool> {
         match ty {
-            Type::Pointer { pointee, is_const } if **pointee == Type::Named(type_name.into()) => {
+            Type::Pointer { pointee, is_const }
+                if matches!(&**pointee, Type::Named(n) if n == type_name)
+                    && !matches!(self.resolve(pointee), Type::Pointer { .. }) =>
+            {
                 Some(*is_const)
             }
             Type::Named(n)
@@ -429,14 +443,11 @@ impl Emitter<'_> {
                 continue;
             }
             let w = Wrap::find(&opts.wraps, &f.name).unwrap_or_default();
-            let plan = match self.plan(f, 1, &w, "self.lib") {
+            let plan = match self.plan(f, 1, &w, opts, "self.lib") {
                 Ok(p) => p,
                 Err(why) => {
-                    let _ = writeln!(methods, "    // `{name}`: annotations ignored: {why}");
-                    match self.plan(f, 1, &Wrap::default(), "self.lib") {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
+                    self.warn(format!("skipped method `{wrapper}::{name}`: {why}"));
+                    continue;
                 }
             };
             let optional = opts.optional.iter().any(|p| glob(p, &f.name));
@@ -487,13 +498,4 @@ impl Emitter<'_> {
             );
         }
     }
-}
-
-/// The parameter annotations of `name`'s wrap specs, for constructors
-/// (whose return value is the new object).
-fn ctor_wrap(wraps: &[Wrap], name: &str) -> Wrap {
-    let mut w = Wrap::find(wraps, name).unwrap_or_default();
-    w.ret = None;
-    w.outs.clear();
-    w
 }

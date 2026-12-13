@@ -137,7 +137,8 @@ fn demo_library() {
         .wrap("demo_checked:ret=negative,safe")
         .wrap("demo_fail_errno:ret=errno,safe")
         .wrap("demo_version:ret=static-str,safe")
-        .wrap("demo_handle_label:slice=buf/len,ret=negative,safe")
+        .wrap("demo_handle_label:slice=buf/len,ret=negative")
+        .safe_handle("demo_handle_label")
         .wrap("demo_greet:str?,safe")
         .wrap("demo_handle_open:out=out,ret=nonzero,safe")
         // Probing the built library marks `demo_not_implemented` optional.
@@ -177,6 +178,7 @@ fn demo_library() {
         "pub fn demo_sum(count: ::core::ffi::c_int, ...) -> ::core::ffi::c_int;",
         "pub safe fn demo_add(",
         "pub struct DemoHandle<'lib> {",
+        "pub unsafe fn demo_handle_label_rs(",
         "pub fn demo_add_ten(&self, x: ::core::ffi::c_int) -> ::core::ffi::c_int {",
         "#[optional]\n            pub fn demo_not_implemented()",
     ] {
@@ -196,6 +198,51 @@ fn demo_library() {
     );
     assert!(!code.contains("DEMO_EMPTY") && !code.contains("DEMO_FUNC_LIKE"));
     run("demo", &work, &code, &fixtures().join("main.rs"), &lib);
+}
+
+#[test]
+fn invalid_annotations_do_not_create_safe_fallbacks() {
+    let generated = match Builder::new()
+        .header(fixtures().join("demo.h"))
+        .owned("demo_handle", "demo_handle_free", ["demo_handle_new"])
+        .wrap("demo_handle_new:str=path,safe")
+        .wrap("demo_handle_label:slice=buf/count,safe")
+        .safe_handle("demo_handle_label")
+        .wrap("demo_handle_set:out=h,safe")
+        .wrap("demo_greet:str?=typo,safe")
+        .wrap("demo_handle_get:safe")
+        .generate()
+    {
+        Ok(g) => g,
+        Err(parse::Error::LibClang(e)) => return skip(&e),
+        Err(e) => panic!("{e}"),
+    };
+    let warnings = generated.warnings.join("\n");
+    for needle in [
+        "no parameter `typo`",
+        "no parameter `path`",
+        "no parameter `count`",
+        "output `h` requires a complete type",
+        "skipped method `DemoHandle::label`",
+        "skipped constructor `demo_handle_new`",
+    ] {
+        assert!(
+            warnings.contains(needle),
+            "missing {needle:?} in {warnings}"
+        );
+    }
+    let code = generated.code;
+    for absent in [
+        "fn demo_handle_new_owned(",
+        "fn demo_handle_label_rs(",
+        "fn demo_handle_set_rs(",
+        "fn demo_greet_rs(",
+        "fn label(",
+    ] {
+        assert!(!code.contains(absent), "unexpected {absent} in bindings");
+    }
+    assert!(code.contains("pub fn get(&self)"));
+    assert!(code.contains("pub unsafe fn demo_handle_get_rs("));
 }
 
 #[test]

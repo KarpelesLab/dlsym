@@ -17,7 +17,7 @@ use crate::codegen::ir::{Function, Header, Item, Type};
 /// | `str=NAME`      | only parameter `NAME` becomes `&CStr`                           |
 /// | `str?` / `str?=NAME` | the same, as `Option<&CStr>` (`None` passes null)         |
 /// | `slice=PTR/LEN` | `PTR` becomes `&[T]` (`&mut [T]` if not `const`; `u8` for `void` and `char`), and `LEN` is its length |
-/// | `out=NAME`      | `NAME` (a `T *`) is removed and its value returned; an [`Owned`](super::Owned) handle comes back as its wrapper, released on every path (`Option` without `ret=`; with `ret=`, a null handle on success is an error) |
+/// | `out=NAME`      | `NAME` (a `T *`) is removed and its value returned. An [`Owned`](super::Owned) handle comes back as its wrapper. With a status check a null handle on success is an error, otherwise it returns an `Option`. |
 /// | `ret=nonzero`   | a non-zero return is `Err(code)`; `Ok` holds the out-parameters |
 /// | `ret=negative`  | a negative return is `Err(code)`; `Ok` holds the return value and out-parameters |
 /// | `ret=errno`     | a negative return is `Err(std::io::Error::last_os_error())`     |
@@ -27,6 +27,10 @@ use crate::codegen::ir::{Function, Header, Item, Type};
 /// Library functions get the wrapper as a `{name}_rs` method next to the
 /// raw one; methods of [`Owned`](super::Owned) handles and C++ objects, and
 /// their constructors, use the annotations directly.
+///
+/// A `safe` annotation on an owned handle method leaves the `_rs` wrapper
+/// accepting a raw handle unsafe. Use `safe_handle` to make the intent explicit.
+/// A failed conversion skips that wrapper and produces a warning.
 ///
 /// A slice wrapper panics before the foreign call if its length does not
 /// fit the C length type or if slices sharing a length differ in size.
@@ -73,6 +77,9 @@ impl Wrap {
         let (pattern, annotations) = spec
             .split_once(':')
             .ok_or_else(|| format!("expected GLOB:ANNOTATION,..., got {spec:?}"))?;
+        if pattern.trim().is_empty() || annotations.split(',').all(|a| a.trim().is_empty()) {
+            return Err(format!("expected GLOB:ANNOTATION,..., got {spec:?}"));
+        }
         let mut w = Wrap {
             pattern: pattern.trim().to_owned(),
             ..Wrap::default()
@@ -87,6 +94,7 @@ impl Wrap {
                 None => (a, None),
             };
             match (key, value) {
+                (_, Some("")) => return Err(format!("missing value in {a:?}")),
                 ("str", None) => w.all_strings = true,
                 ("str", Some(name)) => w.strings.push(name.to_owned()),
                 ("str?", None) => w.all_nullable_strings = true,
@@ -94,12 +102,16 @@ impl Wrap {
                 ("slice", Some(pair)) => {
                     let (ptr, len) = pair
                         .split_once('/')
+                        .filter(|(ptr, len)| !ptr.trim().is_empty() && !len.trim().is_empty())
                         .ok_or_else(|| format!("expected slice=PTR/LEN, got {a:?}"))?;
                     w.slices
                         .push((ptr.trim().to_owned(), len.trim().to_owned()));
                 }
                 ("out", Some(name)) => w.outs.push(name.to_owned()),
                 ("ret", Some(kind)) => {
+                    if w.ret.is_some() {
+                        return Err(format!("multiple return annotations in {spec:?}"));
+                    }
                     w.ret = Some(match kind {
                         "nonzero" => Ret::NonZero,
                         "negative" => Ret::Negative,
@@ -162,6 +174,7 @@ impl Emitter<'_> {
         f: &Function,
         skip: usize,
         w: &Wrap,
+        opts: &Options,
         lib: &str,
     ) -> Result<Plan, String> {
         let params = &f.params[skip..];
@@ -176,6 +189,12 @@ impl Emitter<'_> {
                 .position(|m| m == n)
                 .ok_or_else(|| format!("no parameter `{n}`"))
         };
+        for name in w.strings.iter().chain(&w.nullable_strings) {
+            find(name)?;
+        }
+        if w.all_strings && w.all_nullable_strings {
+            return Err("conflicting str and str? annotations".into());
+        }
         // How each C parameter is supplied.
         enum Arg {
             Plain,
@@ -194,7 +213,10 @@ impl Emitter<'_> {
         for (i, p) in params.iter().enumerate() {
             let wanted = w.strings.contains(&names[i]);
             let wanted_opt = w.nullable_strings.contains(&names[i]);
-            if (w.all_nullable_strings || wanted_opt) && self.is_c_string(&p.ty) {
+            if wanted && wanted_opt {
+                return Err(format!("conflicting string annotations for `{}`", names[i]));
+            }
+            if (w.all_nullable_strings && !wanted || wanted_opt) && self.is_c_string(&p.ty) {
                 how[i] = Arg::OptStr;
             } else if (w.all_strings || wanted) && self.is_c_string(&p.ty) {
                 how[i] = Arg::Str;
@@ -204,6 +226,9 @@ impl Emitter<'_> {
         }
         for (ptr, len) in &w.slices {
             let (p, l) = (find(ptr)?, find(len)?);
+            if w.strings.contains(ptr) || w.nullable_strings.contains(ptr) {
+                return Err(format!("conflicting annotations for `{ptr}`"));
+            }
             if matches!(how[p], Arg::Slice { .. }) {
                 return Err(format!("multiple slice lengths for `{ptr}`"));
             }
@@ -217,6 +242,9 @@ impl Emitter<'_> {
             // the target).
             let elem = match self.resolve(pointee) {
                 Type::Void | Type::Char => "u8".to_owned(),
+                _ if !self.can_allocate(pointee) => {
+                    return Err(format!("slice `{ptr}` requires a complete element type"));
+                }
                 _ => rust_type(pointee),
             };
             how[p] = Arg::Slice {
@@ -229,8 +257,16 @@ impl Emitter<'_> {
                 _ => return Err(format!("conflicting annotations for `{len}`")),
             }
         }
+        if (w.all_strings || w.all_nullable_strings)
+            && !how.iter().any(|a| matches!(a, Arg::Str | Arg::OptStr))
+        {
+            return Err("no matching `const char *` string parameter".into());
+        }
         for out in &w.outs {
             let i = find(out)?;
+            if !matches!(how[i], Arg::Plain) {
+                return Err(format!("conflicting annotations for `{out}`"));
+            }
             let Type::Pointer {
                 pointee,
                 is_const: false,
@@ -238,15 +274,22 @@ impl Emitter<'_> {
             else {
                 return Err(format!("`{out}` is not a mutable pointer"));
             };
-            if **pointee == Type::Void {
-                return Err(format!("`{out}` points to `void`"));
+            if !self.can_allocate(pointee) {
+                return Err(format!("output `{out}` requires a complete type"));
             }
-            let owned = self
-                .owned_wrappers
+            // When the requested owner could not be emitted (e.g. missing
+            // cleanup), never silently substitute an unowned raw pointer.
+            let owned = opts
+                .owned
                 .iter()
-                .find(|(t, _)| self.handle_param(pointee, t).is_some());
+                .find(|o| self.handle_param(pointee, &o.type_name).is_some());
             how[i] = match owned {
-                Some((_, wrapper)) => Arg::OutOwned(rust_type(pointee), wrapper.clone()),
+                Some(o) => {
+                    let wrapper = self.owned_wrappers.get(&o.type_name).ok_or_else(|| {
+                        format!("no owner available for `{}` output `{out}`", o.type_name)
+                    })?;
+                    Arg::OutOwned(rust_type(pointee), wrapper.clone())
+                }
                 None => Arg::Out(rust_type(pointee)),
             };
         }
@@ -365,7 +408,7 @@ impl Emitter<'_> {
                 exprs.push("ret".to_owned());
             }
             for (n, t, handle) in &outs {
-                if *handle && w.ret.is_none() {
+                if *handle && matches!(w.ret, None | Some(Ret::StaticStr)) {
                     tys.push(format!("::core::option::Option<{t}>"));
                 } else {
                     tys.push(t.clone());
@@ -534,7 +577,16 @@ impl Emitter<'_> {
         if opts.wraps.is_empty() {
             return;
         }
-        let taken: std::collections::HashSet<&str> = header
+        for w in &opts.wraps {
+            if !header
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Function(f) if glob(&w.pattern, &f.name)))
+            {
+                self.warn(format!("no function matches wrap pattern `{}`", w.pattern));
+            }
+        }
+        let taken: HashSet<&str> = header
             .items
             .iter()
             .filter_map(|i| match i {
@@ -552,16 +604,13 @@ impl Emitter<'_> {
             };
             let name = format!("{}_rs", f.name);
             if f.variadic || taken.contains(name.as_str()) {
-                let _ = writeln!(
-                    self.out,
-                    "\n// skipped wrapper `{name}`: variadic or name taken"
-                );
+                self.warn(format!("skipped wrapper `{name}`: variadic or name taken"));
                 continue;
             }
-            let plan = match self.plan(f, 0, &w, "self") {
+            let plan = match self.plan(f, 0, &w, opts, "self") {
                 Ok(p) => p,
                 Err(why) => {
-                    let _ = writeln!(self.out, "\n// skipped wrapper `{name}`: {why}");
+                    self.warn(format!("skipped wrapper `{name}`: {why}"));
                     continue;
                 }
             };
@@ -570,7 +619,15 @@ impl Emitter<'_> {
             let call = format!("self.{}({})", ident(&f.name), plan.args.join(", "));
             let body = Self::wrapper_body(&plan, &call, optional, !raw_safe);
             let ret = Self::wrapper_ret(&plan, optional);
-            let (qual, safety) = if w.safe {
+            // A receiver supplies a known live handle only on the owned
+            // method. Its sibling on the bindings still takes a raw handle.
+            let has_handle = f.member.is_some()
+                || f.params.iter().any(|p| {
+                    opts.owned
+                        .iter()
+                        .any(|o| self.handle_param(&p.ty, &o.type_name).is_some())
+                });
+            let (qual, safety) = if w.safe && (!has_handle || raw_safe) {
                 ("", String::new())
             } else {
                 (
@@ -642,6 +699,10 @@ mod tests {
         assert!(Wrap::parse("gzopen:slice=buf").is_err());
         assert!(Wrap::parse("gzopen:ret=maybe").is_err());
         assert!(Wrap::parse("gzopen:frobnicate").is_err());
+        assert!(Wrap::parse("gzopen:").is_err());
+        assert!(Wrap::parse("gzopen:str=").is_err());
+        assert!(Wrap::parse("gzopen:slice=buf/").is_err());
+        assert!(Wrap::parse("gzopen:ret=negative,ret=errno").is_err());
 
         let all = [
             Wrap::parse("gz*:str").unwrap(),
