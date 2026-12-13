@@ -485,6 +485,14 @@ impl<'h> Emitter<'h> {
                     continue;
                 }
                 let width = f.bit_width.unwrap_or(0);
+                if width > 128 {
+                    self.warn(format!(
+                        "skipped accessors for `{name}.{}` ({width} bits exceeds 128)",
+                        f.name
+                    ));
+                    continue;
+                }
+                let suffix = if width > 64 { "128" } else { "" };
                 let bit = f.offset_bits - g.start * 8;
                 let ty = rust_type(&f.ty);
                 let storage = format!("_bitfield{}", g.index);
@@ -495,11 +503,11 @@ impl<'h> Emitter<'h> {
                 let _ = writeln!(
                     methods,
                     "    pub fn {getter}(&self) -> {ty} {{\n        \
-                         let raw = ::dlsym::__private::bitfield_get(&self.{storage}, {bit}, {width});\n        \
+                         let raw = ::dlsym::__private::bitfield_get{suffix}(&self.{storage}, {bit}, {width});\n        \
                          {get}\n    \
                      }}\n\n    \
                      pub fn {setter}(&mut self, value: {ty}) {{\n        \
-                         ::dlsym::__private::bitfield_set(&mut self.{storage}, {bit}, {width}, {set});\n    \
+                         ::dlsym::__private::bitfield_set{suffix}(&mut self.{storage}, {bit}, {width}, {set});\n    \
                      }}\n"
                 );
             }
@@ -517,28 +525,32 @@ impl<'h> Emitter<'h> {
         }
     }
 
-    /// Returns the expressions converting `raw: u64` to the field type, and
-    /// `value` back to `u64`.
+    /// Converts between the helper's unsigned storage and the field type.
     fn bitfield_conversions(&self, ty: &Type, width: u32) -> (String, String) {
-        if let Type::Named(n) = ty
+        let bits = if width > 64 { 128 } else { 64 };
+        let resolved = self.resolve(ty);
+        if let Type::Named(n) = resolved
             && let Some(repr) = self.enums.get(n.as_str())
         {
             let n = ident(n);
             let (get, _) = self.bitfield_conversions(repr, width);
-            return (format!("{n}({get})"), "value.0 as u64".to_owned());
+            return (format!("{n}({get})"), format!("value.0 as u{bits}"));
         }
-        let resolved = self.resolve(ty);
         let ty_s = rust_type(ty);
-        if *resolved == Type::Bool {
-            return ("raw != 0".into(), "value as u64".into());
-        }
-        let signed = is_signed(resolved);
-        let get = if signed {
-            format!("((raw << (64 - {width})) as i64 >> (64 - {width})) as {ty_s}")
-        } else {
-            format!("raw as {ty_s}")
+        let shift = bits - width;
+        let signed = || format!("((raw << {shift}) as i{bits} >> {shift}) as {ty_s}");
+        let get = match resolved {
+            Type::Bool => "raw != 0".into(),
+            // The parser resolves plain char fields from Clang's target.
+            // Use the Rust target for any plain char left in an enum repr.
+            Type::Char => format!(
+                "if ::core::ffi::c_char::MIN != 0 {{ {} }} else {{ raw as {ty_s} }}",
+                signed()
+            ),
+            t if is_signed(t) => signed(),
+            _ => format!("raw as {ty_s}"),
         };
-        (get, "value as u64".into())
+        (get, format!("value as u{bits}"))
     }
 
     fn library(&mut self, items: &[&Item], opts: &Options) {
@@ -980,12 +992,7 @@ fn is_signed(t: &Type) -> bool {
             | Type::LongLong
             | Type::Fixed(_, true)
             | Type::ISize
-    ) || (*t == Type::Char && (c_char_is_signed()))
-}
-
-/// Whether `char` is signed on the host (the generator's target).
-fn c_char_is_signed() -> bool {
-    std::ffi::c_char::MIN != 0
+    )
 }
 
 /// `gz_file` / `gzFile` -> `GzFile`.

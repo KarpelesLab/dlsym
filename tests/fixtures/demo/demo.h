@@ -27,6 +27,7 @@
 
 /** Colors. */
 enum demo_color { DEMO_RED = 1, DEMO_GREEN = 2, DEMO_BLUE = 4 };
+typedef enum demo_color demo_color_alias;
 
 typedef enum { DEMO_SMALL = -1, DEMO_LARGE = 1000 } demo_size;
 
@@ -47,11 +48,24 @@ struct demo_bits {
     unsigned int a : 3;
     signed int b : 5;
     bool flag : 1;
-    enum demo_color color : 4;
+    demo_color_alias color : 4;
     unsigned int : 0;
     unsigned int c : 20;
     uint8_t tail;
 };
+
+#if defined(__SIZEOF_INT128__) && !defined(_WIN32)
+struct demo_wide {
+    unsigned __int128 u : 100;
+    __int128 i : 99;
+};
+DEMO_API int demo_wide_update(struct demo_wide *b);
+#endif
+
+struct demo_doubles {
+    double x, y;
+} __attribute__((packed));
+DEMO_API double demo_doubles_sum(struct demo_doubles p);
 
 struct demo_packed {
     char c;

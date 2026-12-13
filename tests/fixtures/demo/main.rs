@@ -86,6 +86,9 @@ fn main() {
         let r = d.demo_rect_make(1, 2, 3, 4);
         assert_eq!((r.origin.x, r.size.y), (1, 4));
         assert_eq!(d.demo_area(&r), 12);
+        // A packed pair has naturally aligned offsets but lower alignment.
+        assert_eq!(align_of::<demo_doubles>(), 1);
+        assert_eq!(d.demo_doubles_sum(demo_doubles { x: 0.5, y: 3.0 }), 3.5);
 
         // Opaque handles.
         let h = d.demo_handle_new(99);
@@ -143,6 +146,16 @@ fn main() {
         b.set_c(0x12345);
         b.tail = 9;
         assert_eq!(d.demo_bits_check(b), 1);
+
+        #[cfg(all(not(windows), target_pointer_width = "64"))]
+        {
+            let mut wide = demo_wide::default();
+            wide.set_u(1 << 99);
+            wide.set_i(-(1 << 98));
+            assert_eq!(d.demo_wide_update(&mut wide), 1);
+            assert_eq!(wide.u(), (1 << 99) + 1);
+            assert_eq!(wide.i(), -(1 << 98) + 1);
+        }
 
         // Layouts match the C compiler's.
         assert_eq!(d.demo_layout(0), size_of::<demo_bits>());

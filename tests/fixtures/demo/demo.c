@@ -72,6 +72,17 @@ int demo_bits_check(struct demo_bits b) {
            b.tail == 9;
 }
 
+#if defined(__SIZEOF_INT128__) && !defined(_WIN32)
+int demo_wide_update(struct demo_wide *b) {
+    int ok = b->u == ((unsigned __int128)1 << 99) && b->i == -((__int128)1 << 98);
+    b->u++;
+    b->i++;
+    return ok;
+}
+#endif
+
+double demo_doubles_sum(struct demo_doubles p) { return p.x + p.y; }
+
 size_t demo_layout(int which) {
     switch (which) {
     case 0: return sizeof(struct demo_bits);
