@@ -57,7 +57,9 @@ fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String> {
         cfg.push(format!("target_endian = {endian:?}"));
     }
     let has = |prefix: &str| triple.split('-').skip(1).any(|p| p.starts_with(prefix));
-    let os = if has("android") {
+    let os = if triple == crate::codegen::parse::FULLRUST {
+        Some("fullrust")
+    } else if has("android") {
         Some("android")
     } else if has("darwin") || has("macos") {
         Some("macos")

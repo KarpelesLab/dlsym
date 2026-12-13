@@ -377,3 +377,23 @@ fn macro_wrappers_keep_integer_casts_in_evaluation_order() {
     assert!(!code.contains("fn UNSUPPORTED("));
     assert!(warnings.iter().any(|w| w.contains("UNSUPPORTED")));
 }
+
+#[test]
+fn fullrust_uses_linux_headers_and_guards_the_rust_os() {
+    let mut opts = header(
+        "fullrust.h",
+        "#if !defined(__linux__) || !defined(__x86_64__)\n#error wrong C ABI\n#endif\nint value(void);",
+    );
+    opts.target = Some("x86_64-unknown-linux-fullrust".into());
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    assert_eq!(parsed.pointer_width, Some(64));
+    let generated = parsed.generate(Default::default(), None);
+    assert!(generated.code.contains("target_os = \"fullrust\""));
+    assert!(!generated.code.contains("target_env ="));
+    assert!(generated.code.contains("fn value("));
+
+    opts.clang_args.push("-m32".into());
+    assert!(parse::parse(&opts).is_err());
+}

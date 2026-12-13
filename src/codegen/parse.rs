@@ -69,7 +69,8 @@ pub struct Parsed {
     pub warnings: Vec<String>,
     /// The libclang version used.
     pub clang_version: String,
-    /// The target triple clang parsed for (layouts are only valid there).
+    /// Target for the generated bindings. Usually the normalized Clang
+    /// triple. For fullrust this retains the Rust OS spelling.
     pub target: Option<String>,
     /// Pointer width in bits reported by clang for the actual parse target.
     pub pointer_width: Option<u32>,
@@ -183,7 +184,22 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     warnings.extend(errors);
 
     let (target, pointer_width) = tu.target_info();
-    let target = target.or_else(|| opts.target.clone());
+    let target = if opts.target.as_deref() == Some(FULLRUST) {
+        // Clang only sees the foreign C ABI. Keep the Rust OS in the
+        // generated guard, rejecting incompatible clang argument overrides.
+        if target
+            .as_deref()
+            .is_some_and(|t| !t.starts_with("x86_64-") || !t.split('-').any(|part| part == "linux"))
+            || pointer_width.is_some_and(|width| width != 64)
+        {
+            return Err(Error::Parse(
+                "fullrust requires the x86-64 Linux C ABI".into(),
+            ));
+        }
+        opts.target.clone()
+    } else {
+        target.or_else(|| opts.target.clone())
+    };
     let explicit_target = user_args.iter().any(|arg| {
         matches!(
             arg.as_str(),
@@ -231,8 +247,15 @@ fn clang_args(user: &[String], cpp: bool) -> Vec<String> {
     args
 }
 
+pub(super) const FULLRUST: &str = "x86_64-unknown-linux-fullrust";
+
 /// Maps a Rust target triple to clang's spelling where they differ.
 fn clang_triple(rust: &str) -> String {
+    if rust == FULLRUST {
+        // dldota supports both glibc and musl. The caller supplies the
+        // matching headers and sysroot for the foreign library.
+        return "x86_64-unknown-linux".into();
+    }
     let mut parts: Vec<&str> = rust.split('-').collect();
     let arch = match parts.first().copied() {
         Some(a) if a.starts_with("riscv64") => "riscv64",

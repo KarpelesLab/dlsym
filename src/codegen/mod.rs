@@ -156,6 +156,9 @@ impl Builder {
     /// The generated code checks recognized target properties at compile
     /// time. This also disables host probing unless explicitly enabled
     /// with [`probe(true)`](Self::probe).
+    ///
+    /// For `x86_64-unknown-linux-fullrust`, Clang parses the x86-64 Linux
+    /// ABI. Supply headers and a sysroot matching the foreign runtime.
     pub fn target(mut self, triple: impl Into<String>) -> Self {
         self.parse.target = Some(triple.into());
         self
