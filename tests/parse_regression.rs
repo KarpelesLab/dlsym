@@ -49,3 +49,101 @@ fn transitive_headers_include_unselected_files_once() {
     }
     assert!(parsed.header.items.is_empty());
 }
+
+#[test]
+fn opaque_records_are_pointer_only_after_type_resolution() {
+    use dlsym::codegen::ir::Item;
+    let opts = header(
+        "opaque.h",
+        r#"
+        typedef struct Price Price;
+        typedef Price Cost;
+        struct Price { long double amount; int currency; };
+        struct Item { Cost amount[2]; };
+        struct List { struct Item item; };
+        struct Incomplete;
+        union Bits { unsigned a:4; unsigned b:7; };
+        typedef void (*Report)(Cost c);
+        typedef Report Callback;
+        typedef void (*Record)(const Cost *c);
+        Price get_price(void);
+        void charge(Cost value);
+        extern const struct Item item;
+        void nested(struct List list);
+        void incomplete(struct Incomplete x);
+        void unsupported_layout(union Bits x);
+        void callback(Callback cb);
+        void callback_ref(Callback *cb);
+        void inline_callback(void (*fn)(Cost c));
+        void pointer(Cost *value);
+        void valid_callback(Record record);
+        void linked(struct List *list);
+    "#,
+    );
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    let functions: Vec<_> = parsed
+        .header
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some(f.name.as_str()),
+            Item::Typedef(t) if matches!(t.name.as_str(), "Report" | "Callback") => {
+                panic!("unexpected typedef {t:?}")
+            }
+            Item::Var(v) => panic!("unexpected global {v:?}"),
+            Item::Record(r) => {
+                assert!(r.body.is_none(), "{r:?}");
+                None
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(functions, ["pointer", "valid_callback", "linked"]);
+    for bad in [
+        "get_price",
+        "nested",
+        "callback",
+        "inline_callback",
+        "unsupported_layout",
+    ] {
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains(&format!("`{bad}`"))),
+            "{:?}",
+            parsed.warnings
+        );
+    }
+}
+
+#[test]
+fn plain_char_bitfields_respect_target_signedness() {
+    use dlsym::codegen::ir::{Item, Type};
+    let mut opts = header(
+        "signedness.h",
+        "typedef char Byte; struct Bits { char a:3; Byte b:3; };",
+    );
+    for (flag, expected) in [
+        ("-fsigned-char", Type::SChar),
+        ("-funsigned-char", Type::UChar),
+    ] {
+        opts.clang_args = vec![flag.into()];
+        let Some(parsed) = parse_header(&opts) else {
+            return;
+        };
+        let fields = parsed
+            .header
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Record(r) if r.name == "Bits" => Some(&r.body.as_ref().unwrap().fields),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fields[0].ty, expected);
+        assert_eq!(fields[1].ty, expected);
+    }
+}

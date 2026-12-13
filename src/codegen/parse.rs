@@ -173,7 +173,8 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
     ctx.name_overloads();
     let mut consts = evaluate_macros(lib, &args, &umbrella, &macros, &mut ctx);
     consts.extend(ctx.macro_fns(&consts));
-    let header = ctx.take_header(consts);
+    let mut header = ctx.take_header(consts);
+    check_value_types(&mut header, &mut ctx.warnings);
     Ok(Parsed {
         header,
         headers,
@@ -1147,12 +1148,19 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                         raw
                     };
                     self.name_anonymous(desugar(fty), &format!("{parent}_{name}"));
-                    let ty = self.convert(fty, true);
+                    let bit_width = c.bit_width();
+                    // A plain char bitfield needs the signedness Clang chose
+                    // for this target, including any -f{un,}signed-char flag.
+                    let ty = match bit_width.map(|_| fty.canonical().kind()) {
+                        Some(clang::TYPE_CHAR_S) => Type::SChar,
+                        Some(clang::TYPE_CHAR_U) => Type::UChar,
+                        _ => self.convert(fty, true),
+                    };
                     fields.push(Field {
                         name,
                         ty,
                         offset_bits: c.field_offset_bits().unwrap_or(0),
-                        bit_width: c.bit_width(),
+                        bit_width,
                         layout: (fty.size().unwrap_or(0), fty.align().unwrap_or(1)),
                         is_private: !c.is_public(),
                         doc: c.comment(),
@@ -1276,6 +1284,118 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                 .chain(funcs.into_iter().map(|(_, i)| i))
                 .collect(),
         }
+    }
+}
+
+/// Reject incomplete or unrepresentable records wherever the ABI depends
+/// on their fields. Definitions and aliases may follow the first use, so
+/// this runs after collecting the entire dependency graph.
+fn check_value_types(header: &mut Header, warnings: &mut Vec<String>) {
+    // Opaque records can still be named behind pointers. A skipped callback
+    // or array typedef, in contrast, cannot be named anywhere.
+    let mut opaque = HashSet::new();
+    let mut skipped = HashSet::new();
+    for item in &mut header.items {
+        let Item::Record(r) = item else { continue };
+        if let Some(body) = &r.body {
+            if super::emit::representable_record(r.kind, body) {
+                continue;
+            }
+            warnings.push(format!(
+                "`{}` is opaque: cannot reproduce its C layout",
+                r.name
+            ));
+            r.body = None;
+        }
+        opaque.insert(r.name.clone());
+    }
+
+    // Propagate through records and typedef chains in either source order.
+    loop {
+        let before = opaque.len() + skipped.len();
+        for item in &mut header.items {
+            match item {
+                Item::Record(r) => {
+                    let Some(body) = &r.body else { continue };
+                    if let Some(bad) = body
+                        .fields
+                        .iter()
+                        .find_map(|f| invalid_type(&f.ty, &opaque, &skipped, true))
+                    {
+                        warnings.push(format!(
+                            "`{}` is opaque: its layout depends on `{bad}`",
+                            r.name
+                        ));
+                        opaque.insert(r.name.clone());
+                        r.body = None;
+                    }
+                }
+                Item::Typedef(t) => {
+                    if let Some(bad) = invalid_type(&t.ty, &opaque, &skipped, true) {
+                        if matches!(&t.ty, Type::Named(n) if !skipped.contains(n)) {
+                            opaque.insert(t.name.clone());
+                        } else if skipped.insert(t.name.clone()) {
+                            warnings.push(format!(
+                                "skipped typedef `{}`: requires the layout of `{bad}`",
+                                t.name
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if before == opaque.len() + skipped.len() {
+            break;
+        }
+    }
+    header.items.retain(|item| {
+        let check = |ty| invalid_type(ty, &opaque, &skipped, true);
+        let (name, bad) = match item {
+            Item::Typedef(t) => return !skipped.contains(&t.name),
+            Item::Function(f) => (
+                &f.name,
+                f.params
+                    .iter()
+                    .map(|p| &p.ty)
+                    .chain([&f.ret])
+                    .find_map(check),
+            ),
+            Item::Var(v) => (&v.name, check(&v.ty)),
+            Item::MacroFn(m) => (
+                &m.name,
+                m.args.iter().find_map(|a| match a {
+                    MacroArg::SizeOf(n) if opaque.contains(n) || skipped.contains(n) => {
+                        Some(n.as_str())
+                    }
+                    _ => None,
+                }),
+            ),
+            _ => return true,
+        };
+        if let Some(bad) = bad {
+            warnings.push(format!("skipped `{name}`: requires the layout of `{bad}`"));
+            return false;
+        }
+        true
+    });
+}
+
+fn invalid_type<'a>(
+    ty: &'a Type,
+    opaque: &HashSet<String>,
+    skipped: &HashSet<String>,
+    by_value: bool,
+) -> Option<&'a str> {
+    match ty {
+        Type::Named(n) if skipped.contains(n) || (by_value && opaque.contains(n)) => Some(n),
+        Type::Pointer { pointee, .. } => invalid_type(pointee, opaque, skipped, false),
+        Type::Array { elem, .. } => invalid_type(elem, opaque, skipped, true),
+        Type::FnPtr { params, ret, .. } => params
+            .iter()
+            .chain([ret.as_ref()])
+            .find_map(|arg| invalid_type(arg, opaque, skipped, true)),
+        _ => None,
     }
 }
 
