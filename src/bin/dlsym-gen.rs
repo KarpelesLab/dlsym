@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use dlsym::codegen::{emit, parse};
+use dlsym::codegen::{Builder, Target, emit, parse, profile::Profile};
 
 #[path = "dlsym-gen/manifest.rs"]
 mod manifest;
@@ -18,6 +18,7 @@ Output:
       --crate <dir>         write a crate to <dir>: Cargo.toml and src/lib.rs
                             (only if missing) and update src/bindings.rs.
                             Refuse incompatible generated dlsym versions
+      --abi-report <file>   list differences between targets (- for stderr)
       --crate-name <name>   package name for --crate (default: the directory name)
 
 Bindings:
@@ -31,6 +32,8 @@ Bindings:
       --probe               probe a trusted host library even with --target
       --optional <glob>     mark matching functions and variables #[optional]
                             (repeatable)
+      --profile <name>      add sqlite, zlib or curl defaults (repeatable).
+                            Explicit --owned and --wrap entries take precedence
       --owned <TYPE=FREE[,CTOR...]>
                             wrap a handle type in an RAII owner released by
                             FREE, with CTOR_owned constructors returning it
@@ -47,6 +50,8 @@ Bindings:
                               str=NAME       only that parameter
                               str? / str?=NAME  the same, as Option<&CStr>
                               slice=PTR/LEN  PTR -> &[T] / &mut [T], LEN its length
+                              callback=NAME  synchronous host callback (unsafe,
+                                             adds an outer dlsym::Result)
                               out=NAME       return NAME's value instead (an
                                              --owned handle as its wrapper)
                               ret=nonzero    non-zero return -> Err(code)
@@ -73,14 +78,18 @@ Selection (declarations from the headers and the files they #include \"...\"):
       --block <glob>        never bind items whose C name matches (repeatable)
 
 Clang:
-      --target <triple>     generate for this Rust target, checking recognized
-                            target properties at compile time. Disables probing
-                            by default. Add --sysroot after `--` as needed
+      --target <triple>     repeat to merge Rust targets using #[cfg].
+                            Disables host probing by default
+      --target-header T=H   replace common headers for triple T (repeatable)
+      --target-lib T=NAME   replace -l names for T (repeatable)
+      --target-sysroot T=P  use P as the SDK/sysroot for T
+      --target-arg T=ARG    append one Clang argument for T (repeatable)
       --cpp                 parse the headers as C++ (automatic for .hpp, .hh,
                             .hxx): namespaced functions and variables, public
                             static members and trivially copyable types are
-                            bound through their mangled names; overloads get
-                            a parameter-type suffix (f_int, f_double)
+                            bound through their mangled names. Supports
+                            verified template layouts and a subset of Itanium
+                            virtual methods. Overloads get a type suffix
       --libclang <path>     libclang to use (default: $LIBCLANG_PATH,
                             llvm-config, then well-known locations)
       --keep-going          generate even if clang reports errors
@@ -92,6 +101,9 @@ Clang:
 #[derive(Default)]
 struct Args {
     headers: Vec<PathBuf>,
+    targets: Vec<Target>,
+    profiles: Vec<Profile>,
+    report: Option<PathBuf>,
     output: Option<PathBuf>,
     crate_dir: Option<PathBuf>,
     crate_name: Option<String>,
@@ -115,6 +127,7 @@ enum Command {
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut a = Args::default();
+    let mut overrides = Vec::new();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -136,7 +149,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
             "--allow" => a.parse.allow.push(value(&arg)?),
             "--block" => a.parse.block.push(value(&arg)?),
             "--libclang" => a.parse.libclang = Some(value(&arg)?.into()),
-            "--target" => a.parse.target = Some(value(&arg)?),
+            "--target" => a.targets.push(Target::new(value(&arg)?)),
+            "--target-header" | "--target-lib" | "--target-sysroot" | "--target-arg" => {
+                overrides.push((arg.clone(), value(&arg)?));
+            }
+            "--profile" => a.profiles.push(value(&arg)?.parse()?),
+            "--abi-report" => a.report = Some(value(&arg)?.into()),
             "--keep-going" => a.parse.keep_going = true,
             "--cpp" => a.parse.cpp = true,
             "-q" | "--quiet" => a.quiet = true,
@@ -145,13 +163,55 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
             s => a.headers.push(s.into()),
         }
     }
-    if a.headers.is_empty() {
-        return Err("missing header path".into());
+    for (option, assignment) in overrides {
+        let (name, value) = assignment
+            .split_once('=')
+            .filter(|(name, value)| !name.is_empty() && !value.is_empty())
+            .ok_or_else(|| format!("{option} requires TRIPLE=VALUE"))?;
+        let target = a
+            .targets
+            .iter_mut()
+            .find(|t| t.triple == name)
+            .ok_or_else(|| format!("{option} references undeclared --target {name}"))?;
+        match option.as_str() {
+            "--target-header" => target.headers.push(value.into()),
+            "--target-lib" => target.library_names.push(value.into()),
+            "--target-arg" => target.clang_args.push(value.into()),
+            "--target-sysroot" if target.sysroot.is_none() => target.sysroot = Some(value.into()),
+            _ => return Err(format!("duplicate {option} for {name}")),
+        }
+    }
+    if a.headers.is_empty()
+        && (a.targets.is_empty() || a.targets.iter().any(|t| t.headers.is_empty()))
+    {
+        return Err("missing header path for one or more targets".into());
+    }
+    if let Some(report) = &a.report {
+        if a.targets.len() < 2 {
+            return Err("--abi-report needs at least two --target options".into());
+        }
+        if a.output.as_ref() == Some(report)
+            || a.crate_dir.as_ref().is_some_and(|d| {
+                ["Cargo.toml", "src/lib.rs", "src/bindings.rs"]
+                    .iter()
+                    .any(|f| d.join(f) == *report)
+            })
+        {
+            return Err("--abi-report cannot replace a bindings output".into());
+        }
     }
     if a.output.is_some() && a.crate_dir.is_some() {
         return Err("--output and --crate are mutually exclusive".into());
     }
     a.parse.headers = a.headers.clone();
+    // Include target-specific inputs in source comments and name inference.
+    for target in &a.targets {
+        for header in &target.headers {
+            if !a.headers.contains(header) {
+                a.headers.push(header.clone());
+            }
+        }
+    }
     Ok(Command::Run(Box::new(a)))
 }
 
@@ -267,20 +327,6 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(dir) = &args.crate_dir {
         manifest::check(dir, args.quiet)?;
     }
-    let parsed = parse::parse(&args.parse).map_err(|e| e.to_string())?;
-    let struct_name = args.struct_name.clone().unwrap_or_else(|| {
-        // Avoid clashing with a type of the same name (`class Hunspell`).
-        let mut name = struct_name_for(&args.headers[0]);
-        while parsed
-            .header
-            .items
-            .iter()
-            .any(|i| i.type_name() == Some(name.as_str()))
-        {
-            name.push_str("Lib");
-        }
-        name
-    });
     let headers: Vec<String> = args
         .headers
         .iter()
@@ -292,7 +338,10 @@ fn run(args: &Args) -> Result<(), String> {
         })
         .collect();
     let mut emit_opts = emit::Options::default();
-    emit_opts.struct_name = struct_name.clone();
+    emit_opts.struct_name = args
+        .struct_name
+        .clone()
+        .unwrap_or_else(|| struct_name_for(&args.headers[0]));
     emit_opts.library_names = args.libs.clone();
     emit_opts.optional = args.optional.clone();
     emit_opts.safe = args.safe.clone();
@@ -300,7 +349,30 @@ fn run(args: &Args) -> Result<(), String> {
     emit_opts.wraps = args.wraps.clone();
     emit_opts.owned = args.owned.clone();
     emit_opts.comment = vec![format!("Source: {}", headers.join(", "))];
-    let generated = parsed.generate(emit_opts, args.probe);
+    let mut builder = Builder::from_options(args.parse.clone(), emit_opts);
+    for target in &args.targets {
+        builder = builder.target(target.clone());
+    }
+    for &profile in &args.profiles {
+        builder = builder.profile(profile);
+    }
+    if let Some(probe) = args.probe {
+        builder = builder.probe(probe);
+    }
+    let generated = builder.generate().map_err(|e| e.to_string())?;
+    if let Some(path) = &args.report {
+        let report = if generated.differences.is_empty() {
+            "No declaration differences detected.\n".into()
+        } else {
+            format!("{}\n", generated.differences.join("\n"))
+        };
+        if path == Path::new("-") {
+            eprint!("{report}");
+        } else {
+            std::fs::write(path, report).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    let struct_name = generated.struct_name;
     let code = generated.code;
     if !args.quiet {
         for w in generated.warnings {
@@ -314,7 +386,9 @@ fn run(args: &Args) -> Result<(), String> {
             args.crate_name.as_deref(),
             &struct_name,
             &headers,
-            &args.libs,
+            !args.libs.is_empty()
+                || (!args.targets.is_empty()
+                    && args.targets.iter().all(|t| !t.library_names.is_empty())),
             &code,
         )
     } else if let Some(path) = &args.output {
@@ -330,7 +404,7 @@ fn write_crate(
     name: Option<&str>,
     struct_name: &str,
     headers: &[String],
-    libs: &[String],
+    has_default: bool,
     code: &str,
 ) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
@@ -364,7 +438,7 @@ fn write_crate(
 
     let lib_rs = src.join("lib.rs");
     if !lib_rs.exists() {
-        let open = if libs.is_empty() {
+        let open = if !has_default {
             format!("{struct_name}::open(\"path/to/library\")")
         } else {
             format!("{struct_name}::open_default()")
@@ -426,6 +500,34 @@ mod tests {
                 panic!()
             };
             assert_eq!(r.probe, Some(probe));
+        }
+    }
+
+    #[test]
+    fn reject_incomplete_target_options() {
+        for args in [
+            &["--target", "t", "--target-lib", "other=lib", "x.h"][..],
+            &["--target", "t", "--target-lib", "t=", "x.h"],
+            &["--target", "t", "--target-arg", "broken", "x.h"],
+            &["--target", "a", "--target", "b", "--target-header", "b=b.h"],
+            &["--abi-report", "report", "x.h"],
+            &[
+                "--target",
+                "a",
+                "--target",
+                "b",
+                "--abi-report",
+                "x",
+                "-o",
+                "x",
+                "x.h",
+            ],
+            &["--profile", "typo", "x.h"],
+        ] {
+            assert!(
+                parse_args(args.iter().copied().map(String::from)).is_err(),
+                "{args:?}"
+            );
         }
     }
 

@@ -2,7 +2,6 @@
 #![cfg(feature = "codegen")]
 
 use std::path::{Path, PathBuf};
-#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 use std::process::Command;
 
 use dlsym::codegen::{Builder, Generated, Target, parse};
@@ -179,4 +178,84 @@ fn per_target_headers_and_duplicate_guards() {
             .to_string();
         assert!(error.contains("overlapping"), "{error}");
     }
+}
+
+#[test]
+fn cli_target_inputs_and_abi_report() {
+    use std::fs;
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("target-inputs");
+    fs::create_dir_all(root.join("sdk/usr/include")).unwrap();
+    fs::write(
+        root.join("sdk/usr/include/unique_dlsym_api.h"),
+        "#define VALUE 24\nint from_sdk(void);",
+    )
+    .unwrap();
+    fs::write(
+        root.join("native.h"),
+        "#include <unique_dlsym_api.h>\nint shared(void);\nint variant(int x);",
+    )
+    .unwrap();
+    fs::write(
+        root.join("foreign.h"),
+        r#"
+        #ifndef EXAMPLE
+        #error Missing target definition
+        #endif
+        #define VALUE EXAMPLE
+        int shared(void);
+        float variant(float x);
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dlsym-gen"))
+        .current_dir(&root)
+        .args([
+            "--target-header",
+            &format!("{LINUX}=native.h"),
+            "--target",
+            LINUX,
+            "--target-sysroot",
+            &format!("{LINUX}=sdk"),
+            "--target",
+            WINDOWS,
+            "--target-header",
+            &format!("{WINDOWS}=foreign.h"),
+            "--target-arg",
+            &format!("{WINDOWS}=-DEXAMPLE=28"),
+            "--target-lib",
+            &format!("{LINUX}=libexample.so"),
+            "--target-lib",
+            &format!("{WINDOWS}=example.dll"),
+            "--abi-report",
+            "abi.txt",
+            "-o",
+            "bindings.rs",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("libclang")
+        && !std::env::var("DLSYM_REQUIRE_E2E").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        eprintln!("skipping CLI test: {stderr}");
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
+    let code = fs::read_to_string(root.join("bindings.rs")).unwrap();
+    assert_eq!(code.matches("pub fn shared(").count(), 1);
+    assert_eq!(code.matches("pub fn variant(").count(), 2);
+    for needle in ["from_sdk", "libexample.so", "example.dll"] {
+        assert!(code.contains(needle), "missing {needle}");
+    }
+    let report = fs::read_to_string(root.join("abi.txt")).unwrap();
+    for needle in [
+        "function variant",
+        "constant VALUE",
+        "function from_sdk",
+        "absent",
+    ] {
+        assert!(report.contains(needle), "{report}");
+    }
+    assert!(!report.contains("function shared"));
 }
