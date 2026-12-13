@@ -69,7 +69,10 @@ fn run(name: &str, work: &Path, code: &str, main: &Path, lib: &Path) {
         work.join("Cargo.toml"),
         format!(
             "[package]\nname = \"{name}-e2e\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
-             [dependencies]\ndlsym = {{ path = {:?} }}\n\n[workspace]\n",
+             [dependencies]\ndlsym = {{ path = {:?} }}\n\n\
+             [lints.rust]\n\
+             unexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(target_os, values(\"fullrust\"))'] }}\n\n\
+             [workspace]\n",
             env!("CARGO_MANIFEST_DIR")
         ),
     )
@@ -326,13 +329,16 @@ fn cpp_library() {
     let lib = work.join(dlsym::library_filename("cpp"));
     compile(&cxx, &fixtures.join("cpp.cpp"), &lib);
 
-    let generated = match Builder::new()
+    let mut builder = Builder::new()
         .header(fixtures.join("cpp.hpp"))
         .struct_name("Cpp")
         .safe_handle("geo_Counter_get")
-        .library_name(lib.to_str().unwrap())
-        .generate()
-    {
+        .library_name(lib.to_str().unwrap());
+    if let Ok(target) = std::env::var("CARGO_BUILD_TARGET") {
+        // The nested build can run on fullrust using the host C++ fixture.
+        builder = builder.target(target).probe(true);
+    }
+    let generated = match builder.generate() {
         Ok(g) => g,
         Err(parse::Error::LibClang(e)) => return skip(&e),
         Err(e) => panic!("{e}"),

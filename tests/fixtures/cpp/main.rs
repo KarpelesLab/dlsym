@@ -28,15 +28,16 @@ fn main() {
         let swapped = c.geo_swap_pair(geo_Pair_int { x: 11, y: -17 });
         assert_eq!((swapped.x, swapped.y), (-17, 11));
         #[cfg(all(
-            any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        assert_eq!(c.geo_doubled(geo_Value_double { data: 2.75 }).data, 5.5);
-        #[cfg(all(
-            any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
+            any(
+                target_os = "linux",
+                target_os = "fullrust",
+                target_os = "macos",
+                target_os = "freebsd"
+            ),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
+            assert_eq!(c.geo_doubled(geo_Value_double { data: 2.75 }).data, 5.5);
             for (multiply, initial, shifted) in [(false, 10, 12), (true, 21, 35)] {
                 let op = c.geo_make_operation(multiply);
                 assert_eq!(c.geo_Operation_evaluate(op, 7).unwrap(), initial);
@@ -72,7 +73,12 @@ fn main() {
             a.add_int(3);
             assert_eq!(a.get(), 3);
             #[cfg(all(
-                any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
+                any(
+                    target_os = "linux",
+                    target_os = "fullrust",
+                    target_os = "macos",
+                    target_os = "freebsd"
+                ),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             {

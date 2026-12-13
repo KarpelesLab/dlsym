@@ -373,6 +373,16 @@ installed. Set `DLSYM_REQUIRE_E2E=1` to require the generator fixtures.
 With dependencies cached, `cargo test --offline --all-features` keeps
 the nested fixture builds offline too.
 
+On an x86-64 GNU/Linux host with the fullrust toolchain active, run the
+generator on the host and build the callback and C++ fixtures for fullrust
+with the following command.
+
+```sh
+DLSYM_REQUIRE_E2E=1 CARGO_BUILD_TARGET=x86_64-unknown-linux-fullrust \
+    cargo test --target x86_64-unknown-linux-gnu --all-features \
+    --test codegen -- callbacks cpp_library
+```
+
 ## Compared to libloading
 
 |                                      | libloading | dlsym |
