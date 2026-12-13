@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/dlsym/compare/v0.1.1...v0.2.0) - 2026-12-13
+
+### Added
+
+- *(codegen)* generate guarded fullrust bindings using the Linux C ABI
+- *(codegen)* report the pointer width used by libclang
+- support explicit Win64 and System V x86-64 function types
+- add a guard for releasing object storage during destructor unwinding
+- *(codegen)* report transitive header paths for build scripts
+
+### Fixed
+
+- preserve the order of existing loader error variants
+- *(codegen)* use asm labels declared on later C prototypes for all declarations
+- *(loader)* retain providers for global lookups on glibc Linux
+- *(codegen)* guard actual Clang pointer width and ARM and Apple target ABIs
+- *(codegen)* translate Apple simulator and Windows gnullvm triples for Clang
+- [**breaking**] require ABI compatibility when loading bindings or extracting typed pointers
+- *(fullrust)* wrap the libclang visitor and check static linkage in CI
+- *(codegen)* preserve explicit integer casts in macro wrappers
+- *(codegen)* deduplicate constructors and test both shared length orders
+- *(codegen)* guard explicit targets, limit host probes and expose header dependencies
+- *(fullrust)* distinguish null functions and wrapping failures from missing symbols
+- *(codegen)* resolve active macros after redefinitions and undef
+- *(codegen)* require cleanup for owned handles and expose explicit close
+- *(codegen)* preserve calling conventions and C aliases, select C++ members independently
+- *(codegen)* validate wrapper conversions and keep raw handle calls unsafe
+- *(codegen)* emit alias-aware bitfield accessors up to 128 bits and exercise packed calls
+- *(codegen)* validate by-value layouts after resolving record dependencies
+- *(codegen)* check shared slice lengths and preserve typed wrapper values
+- *(codegen)* preserve packed field types and report unusable layouts and skipped items
+- exclude cfg-disabled declarations from symbol index searches
+- support unaligned bitfields up to 128 bits
+- *(codegen)* make the default builder generate an includable Bindings module
+
+### Other
+
+- cover loader lifetimes, fullrust, target selection and owned handle migration
+- cover the Windows process ID alias in the bindings example
+- keep safe fixture calls valid for concurrent and boundary inputs
+- clarify pointer and lifetime guarantees and test default rustdoc in CI
+- *(codegen)* verify default builders, target checks and explicit probe overrides
+- replace the libc crate with oscall path conversion and native loader declarations
+- *(codegen)* keep nested fixture builds offline and reuse dependency versions
+- *(codegen)* isolate C and C++ owner emission
+
 ### Changed
 
 - **`Bindings::load` now requires `unsafe`.** Check the selected
