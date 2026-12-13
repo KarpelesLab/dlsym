@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/KarpelesLab/dlsym/compare/v0.2.0...v0.2.1) - 2026-12-13
+
+### Added
+
+- *(cli)* accept target-specific inputs, ABI reports and built-in profiles
+- *(codegen)* add reusable SQLite, zlib and libcurl annotation profiles
+- *(codegen)* merge distinct targets into shared declarations and report ABI differences
+- *(codegen)* dispatch virtual C++ methods through supported Itanium vtables
+- *(codegen)* distinguish vtable dispatch from exported functions in the IR
+- *(codegen)* instantiate and verify trivially copyable C++ templates by value
+- *(codegen)* guard synchronous callback trampolines on fullrust
+
+### Fixed
+
+- *(cli)* support reports inside new crates and avoid shadowing the Bindings struct
+- *(codegen)* apply profile defaults only to selected functions and test CLI parity
+- *(codegen)* report target C long widths and char signedness using Clang data
+- *(cli)* check generated crate dependencies before replacing bindings
+
+### Other
+
+- *(fullrust)* run virtual C++ calls and template round trips in generated fixtures
+- explain multi-target generation, upgrades, profiles, callbacks and C++ limits
+- *(codegen)* exercise generated callbacks and fullrust host thread locals
+- *(cli)* preserve custom crate settings and reject incompatible regeneration
+- *(codegen)* separate declarations, symbol blocks and loader defaults for target merging
+
 ## [0.2.0](https://github.com/KarpelesLab/dlsym/compare/v0.1.1...v0.2.0) - 2026-12-13
 
 ### Added
