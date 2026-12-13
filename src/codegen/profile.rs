@@ -19,7 +19,7 @@
 
 use std::str::FromStr;
 
-use super::{Builder, emit};
+use super::{Builder, emit, ir};
 
 /// Built-in defaults for a library's C API.
 ///
@@ -64,6 +64,21 @@ impl Profile {
     /// Fill in missing annotations on existing low-level emitter options.
     /// Apply after any custom owner and wrapper declarations.
     pub fn apply(self, opts: &mut emit::Options) {
+        self.apply_if(opts, |_| true);
+    }
+
+    // A target may expose only part of a library, e.g. after `--allow`.
+    // Unmatched explicit annotations should still produce diagnostics.
+    pub(super) fn apply_present(self, header: &ir::Header, opts: &mut emit::Options) {
+        self.apply_if(opts, |name| {
+            header
+                .items
+                .iter()
+                .any(|item| matches!(item, ir::Item::Function(f) if f.name == name))
+        });
+    }
+
+    fn apply_if(self, opts: &mut emit::Options, present: impl Fn(&str) -> bool) {
         let (owner, wraps): (_, &[&str]) = match self {
             Self::Sqlite => (
                 "sqlite3=sqlite3_close",
@@ -94,11 +109,15 @@ impl Profile {
             ),
         };
         let owner = emit::Owned::parse(owner).expect("valid built-in owner");
-        if !opts.owned.iter().any(|o| o.type_name == owner.type_name) {
-            opts.owned.push(owner);
-        }
+        let mut needs_owner = present(&owner.free) || owner.constructors.iter().any(|c| present(c));
         for spec in wraps {
             let wrap = emit::Wrap::parse(spec).expect("valid built-in wrapper");
+            if !present(&wrap.pattern) {
+                continue;
+            }
+            // An out-handle also requires a checked release function. Keep
+            // that check even if the release was filtered out of the header.
+            needs_owner |= !wrap.outs.is_empty();
             if !opts
                 .wraps
                 .iter()
@@ -106,6 +125,9 @@ impl Profile {
             {
                 opts.wraps.push(wrap);
             }
+        }
+        if needs_owner && !opts.owned.iter().any(|o| o.type_name == owner.type_name) {
+            opts.owned.push(owner);
         }
     }
 }

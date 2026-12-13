@@ -147,10 +147,10 @@ pub(super) fn generate(builder: &Builder) -> Result<Generated, parse::Error> {
     }) {
         name.push_str("Lib");
     }
-    for (_, opts) in &mut units {
+    for (parsed, opts) in &mut units {
         opts.struct_name.clone_from(&name);
         for profile in &builder.profiles {
-            profile.apply(opts);
+            profile.apply_present(&parsed.header, opts);
         }
     }
     if units.len() == 1 {
