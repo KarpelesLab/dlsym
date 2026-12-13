@@ -17,6 +17,14 @@ pub struct Header {
 pub enum Item {
     /// A function prototype.
     Function(Function),
+    /// A C++ method dispatched through the receiver's vtable. This item
+    /// does not name an exported function and must not be probed or loaded.
+    VirtualMethod {
+        /// Method signature, including the explicit `this` parameter.
+        function: Function,
+        /// Function pointer index, relative to the vtable address point.
+        slot: u32,
+    },
     /// A global variable.
     Var(Var),
     /// A struct or union.
