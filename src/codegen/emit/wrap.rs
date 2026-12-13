@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::{Emitter, Options, glob, ident, rust_type};
-use crate::codegen::ir::{Function, Header, Item, Type};
+use crate::codegen::ir::{Abi, Function, Header, Item, Type};
 
 /// Annotations for the functions matching a glob, parsed from
 /// `GLOB:ANNOTATION,...`:
@@ -17,6 +17,7 @@ use crate::codegen::ir::{Function, Header, Item, Type};
 /// | `str=NAME`      | only parameter `NAME` becomes `&CStr`                           |
 /// | `str?` / `str?=NAME` | the same, as `Option<&CStr>` (`None` passes null)         |
 /// | `slice=PTR/LEN` | `PTR` becomes `&[T]` (`&mut [T]` if not `const`; `u8` for `void` and `char`), and `LEN` is its length |
+/// | `callback=NAME` | Pass a synchronous host callback. On fullrust the wrapper keeps a trampoline alive for this call. |
 /// | `out=NAME`      | `NAME` (a `T *`) is removed and its value returned. An [`Owned`](super::Owned) handle comes back as its wrapper. With a status check a null handle on success is an error, otherwise it returns an `Option`. |
 /// | `ret=nonzero`   | a non-zero return is `Err(code)`; `Ok` holds the out-parameters |
 /// | `ret=negative`  | a negative return is `Err(code)`; `Ok` holds the return value and out-parameters |
@@ -34,6 +35,20 @@ use crate::codegen::ir::{Function, Header, Item, Type};
 ///
 /// A slice wrapper panics before the foreign call if its length does not
 /// fit the C length type or if slices sharing a length differ in size.
+///
+/// A `callback=NAME` parameter must be a non-variadic C function pointer
+/// (possibly a typedef). Pass `Some(host_fn)` or, if the library allows a
+/// null callback, `None`. Repeat the annotation for multiple callbacks.
+/// On every target the wrapper adds an outer [`crate::Result`] to report
+/// trampoline setup errors separately from the function's result. Other
+/// targets pass the pointer through unchanged. Callback wrappers remain
+/// `unsafe` even with `safe` or `safe_handle`. The caller must ensure the
+/// callbacks are valid for all invocations, never unwind, and are neither
+/// retained nor called after the foreign call returns.
+///
+/// For retained callbacks use the raw API. On fullrust create a guard with
+/// `dlsym::os::fullrust::context()?.callback(...)` and keep it alive until
+/// the callback is unregistered and all invocations have finished.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Wrap {
@@ -49,6 +64,8 @@ pub struct Wrap {
     pub nullable_strings: Vec<String>,
     /// `slice=PTR/LEN` pairs.
     pub slices: Vec<(String, String)>,
+    /// `callback=NAME` synchronous host callback parameters.
+    pub callbacks: Vec<String>,
     /// `out=NAME` parameters.
     pub outs: Vec<String>,
     /// How the return value signals errors.
@@ -107,6 +124,7 @@ impl Wrap {
                     w.slices
                         .push((ptr.trim().to_owned(), len.trim().to_owned()));
                 }
+                ("callback", Some(name)) => w.callbacks.push(name.to_owned()),
                 ("out", Some(name)) => w.outs.push(name.to_owned()),
                 ("ret", Some(kind)) => {
                     if w.ret.is_some() {
@@ -139,6 +157,7 @@ impl Wrap {
             m.nullable_strings
                 .extend(w.nullable_strings.iter().cloned());
             m.slices.extend(w.slices.iter().cloned());
+            m.callbacks.extend(w.callbacks.iter().cloned());
             m.outs.extend(w.outs.iter().cloned());
             m.ret = w.ret.or(m.ret);
             m.safe |= w.safe;
@@ -163,6 +182,50 @@ pub(super) struct Plan {
     pub ret_expr: String,
     /// Whether the call's result is used.
     pub uses_ret: bool,
+    /// Callback setup can fail before the library call.
+    pub callbacks: bool,
+}
+
+impl Plan {
+    pub(super) fn result_type(&self, ty: String) -> String {
+        if self.callbacks {
+            format!("::dlsym::Result<{ty}>")
+        } else {
+            ty
+        }
+    }
+
+    pub(super) fn success(&self, expr: String) -> String {
+        if self.callbacks {
+            format!("::core::result::Result::Ok({expr})")
+        } else {
+            expr
+        }
+    }
+
+    pub(super) fn unwrap_optional(&self, call: String) -> String {
+        if self.callbacks {
+            // `?` cannot propagate the optional symbol through the outer Result.
+            format!(
+                "match {call} {{\n            \
+                     ::core::option::Option::Some(ret) => ret,\n            \
+                     ::core::option::Option::None => return ::core::result::Result::Ok(::core::option::Option::None),\n        \
+                 }}"
+            )
+        } else {
+            format!("{call}?")
+        }
+    }
+
+    pub(super) fn callback_doc(&self) -> &'static str {
+        if self.callbacks {
+            "    /// Supply host callbacks valid for every invocation. They must not unwind.\n    \
+             /// The library must finish all calls before returning and must not retain\n    \
+             /// the callbacks. Pass `None` only when the library allows a null callback.\n"
+        } else {
+            ""
+        }
+    }
 }
 
 impl Emitter<'_> {
@@ -198,6 +261,7 @@ impl Emitter<'_> {
         // How each C parameter is supplied.
         enum Arg {
             Plain,
+            Callback,
             Str,
             OptStr,
             Slice {
@@ -262,6 +326,25 @@ impl Emitter<'_> {
         {
             return Err("no matching `const char *` string parameter".into());
         }
+        for callback in &w.callbacks {
+            let i = find(callback)?;
+            if !matches!(how[i], Arg::Plain) {
+                return Err(format!("conflicting annotations for `{callback}`"));
+            }
+            if !matches!(
+                self.resolve(&params[i].ty),
+                Type::FnPtr {
+                    abi: Abi::C,
+                    variadic: false,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "callback `{callback}` requires a non-variadic C function pointer"
+                ));
+            }
+            how[i] = Arg::Callback;
+        }
         for out in &w.outs {
             let i = find(out)?;
             if !matches!(how[i], Arg::Plain) {
@@ -302,6 +385,7 @@ impl Emitter<'_> {
             ret_ty: String::new(),
             ret_expr: String::new(),
             uses_ret: true,
+            callbacks: !w.callbacks.is_empty(),
         };
         // Look up annotations using the original C names, then give each
         // parameter a distinct Rust identifier. Reserve all internal locals
@@ -325,6 +409,15 @@ impl Emitter<'_> {
                 Arg::Plain => {
                     let _ = write!(plan.params, ", {n}: {}", rust_type(&params[i].ty));
                     plan.args.push(n);
+                }
+                Arg::Callback => {
+                    let _ = write!(plan.params, ", {n}: {}", rust_type(&params[i].ty));
+                    let _ = writeln!(
+                        plan.setup,
+                        "        // SAFETY: this parameter is a nullable host C function pointer.\n        \
+                         let {n} = unsafe {{ ::dlsym::__private::Callback::new({n}) }}?;"
+                    );
+                    plan.args.push(format!("{n}.get()"));
                 }
                 Arg::Str => {
                     let _ = write!(plan.params, ", {n}: &::core::ffi::CStr");
@@ -536,12 +629,14 @@ impl Emitter<'_> {
             };
             return call;
         }
-        let q = if optional { "?" } else { "" };
-        let call = if unsafe_call {
-            format!("unsafe {{ {call} }}{q}")
+        let mut call = if unsafe_call {
+            format!("unsafe {{ {call} }}")
         } else {
-            format!("{call}{q}")
+            call.to_owned()
         };
+        if optional {
+            call = plan.unwrap_optional(call);
+        }
         let mut body = plan.setup.clone();
         if unsafe_call {
             body.push_str("        // SAFETY: the arguments are converted from valid Rust values; the\n        \
@@ -557,17 +652,21 @@ impl Emitter<'_> {
         } else {
             let _ = writeln!(body, "        {call};");
         }
-        let _ = writeln!(body, "{}        {expr}", plan.post);
+        let _ = writeln!(body, "{}        {}", plan.post, plan.success(expr));
         body
     }
 
     /// The return type of a wrapper (` -> T`, or nothing for `()`).
     pub(super) fn wrapper_ret(plan: &Plan, optional: bool) -> String {
-        match (plan.ret_ty.as_str(), optional) {
-            ("()", false) | ("", false) => String::new(),
-            ("()", true) | ("", true) => " -> ::core::option::Option<()>".into(),
-            (t, false) => format!(" -> {t}"),
-            (t, true) => format!(" -> ::core::option::Option<{t}>"),
+        let mut ty = plan.ret_ty.clone();
+        if optional {
+            ty = format!("::core::option::Option<{ty}>");
+        }
+        let ty = plan.result_type(ty);
+        if ty == "()" {
+            String::new()
+        } else {
+            format!(" -> {ty}")
         }
     }
 
@@ -627,7 +726,8 @@ impl Emitter<'_> {
                         .iter()
                         .any(|o| self.handle_param(&p.ty, &o.type_name).is_some())
                 });
-            let (qual, safety) = if w.safe && (!has_handle || raw_safe) {
+            let callback_doc = plan.callback_doc();
+            let (qual, safety) = if w.safe && (!has_handle || raw_safe) && !plan.callbacks {
                 ("", String::new())
             } else {
                 (
@@ -641,7 +741,7 @@ impl Emitter<'_> {
             let _ = write!(
                 methods,
                 "    /// [`{0}`](Self::{0}) with Rust types.\n\
-                 {safety}    \
+                 {safety}{callback_doc}    \
                  #[allow(clippy::too_many_arguments)]\n    \
                  pub {qual}fn {1}(&self{2}){ret} {{\n{body}    }}\n\n",
                 ident(&f.name),

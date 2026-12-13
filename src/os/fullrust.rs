@@ -14,8 +14,10 @@
 //!   trampoline: pass it through [`Library::wrap`](crate::Library::wrap)
 //!   before calling it.
 //! - A host function passed to foreign code (a callback, e.g. a `qsort`
-//!   comparator) must be wrapped with [`Context::callback`] first; see
-//!   [`context`].
+//!   comparator) needs a trampoline. Generated `callback=NAME` wrappers
+//!   provide it for synchronous calls. For retained callbacks or raw calls,
+//!   use [`Context::callback`] and keep its guard alive until unregistration
+//!   and completion of all outstanding invocations. See [`context`].
 //! - Each host thread runs foreign code as a foreign thread of its own, with
 //!   its own `errno` and thread-local data, concurrently with the others.
 //! - [`Library::this`](crate::Library::this) is the foreign global scope: the
@@ -124,6 +126,19 @@ pub fn context() -> Result<&'static Context> {
             path: Default::default(),
             message: message.to_owned(),
         })
+}
+
+/// Creates the trampoline guard used by generated synchronous callbacks.
+///
+/// # Safety
+///
+/// `F` must be an `extern "C"` function pointer type.
+pub(crate) unsafe fn callback<F: Copy>(f: F) -> Result<dldota::Callback<'static, F>> {
+    let ctx = context()?;
+    // SAFETY: the caller supplies a host C function pointer.
+    unsafe { ctx.callback(f) }.map_err(|e| Error::Wrap {
+        message: e.to_string(),
+    })
 }
 
 /// An owned handle from the foreign `dlopen`.

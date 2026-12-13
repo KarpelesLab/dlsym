@@ -168,6 +168,47 @@ pub const fn link_name(s: &'static str) -> &'static CStr {
 /// Fails to compile unless `T` is `Sync`.
 pub const fn assert_sync<T: ?Sized + Sync>() {}
 
+/// Keeps a callback usable for a single synchronous foreign call.
+pub struct Callback<F> {
+    #[cfg(target_os = "fullrust")]
+    inner: Option<dldota::Callback<'static, F>>,
+    #[cfg(not(target_os = "fullrust"))]
+    inner: Option<F>,
+}
+
+impl<F: Copy> Callback<F> {
+    /// Wraps a non-null host callback on fullrust. A null callback does not
+    /// need a trampoline or a loader context.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be an `extern "C"` function pointer type.
+    #[inline]
+    pub unsafe fn new(inner: Option<F>) -> Result<Self> {
+        #[cfg(target_os = "fullrust")]
+        let inner = inner
+            .map(|f| {
+                // SAFETY: `F` is a host C function pointer by contract.
+                unsafe { imp::callback(f) }
+            })
+            .transpose()?;
+        Ok(Self { inner })
+    }
+
+    /// The pointer to pass to foreign code, valid until this guard is dropped.
+    #[inline]
+    pub fn get(&self) -> Option<F> {
+        #[cfg(target_os = "fullrust")]
+        {
+            self.inner.as_deref().copied()
+        }
+        #[cfg(not(target_os = "fullrust"))]
+        {
+            self.inner
+        }
+    }
+}
+
 /// Reads a `width`-bit field starting `bit` bits into `storage`, as laid out
 /// by the C compiler for the target's byte order.
 pub fn bitfield_get(storage: &[u8], bit: u64, width: u32) -> u64 {

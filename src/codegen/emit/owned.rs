@@ -187,13 +187,14 @@ impl Emitter<'_> {
                     ));
                     continue;
                 }
-                let optional = opts.optional.iter().any(|p| glob(p, ctor));
-                let call = format!(
-                    "self.{}({}){}",
-                    ident(ctor),
-                    plan.args.join(", "),
-                    if optional { "?" } else { "" }
-                );
+                let mut call = format!("self.{}({})", ident(ctor), plan.args.join(", "));
+                if opts.optional.iter().any(|p| glob(p, ctor)) {
+                    call = plan.unwrap_optional(call);
+                }
+                let ret = plan.result_type(format!("::core::option::Option<{wrapper}<'_>>"));
+                let result =
+                    plan.success(format!("unsafe {{ {wrapper}::from_raw(self, {call}) }}"));
+                let callback_doc = plan.callback_doc();
                 let setup = &plan.setup;
                 let (qual, safety_doc) = if safe {
                     ("", String::new())
@@ -208,12 +209,12 @@ impl Emitter<'_> {
                 let _ = write!(
                     ctor_methods,
                     "    /// Calls `{ctor}` and takes ownership of the result (`None` if it is null).\n\
-                     {safety_doc}    \
+                     {safety_doc}{callback_doc}    \
                      #[allow(clippy::too_many_arguments)]\n    \
-                     pub {qual}fn {method}(&self{}) -> ::core::option::Option<{wrapper}<'_>> {{\n\
+                     pub {qual}fn {method}(&self{}) -> {ret} {{\n\
                      {setup}        \
                          // SAFETY: `{ctor}` returns a new handle owned by the caller.\n        \
-                         unsafe {{ {wrapper}::from_raw(self, {call}) }}\n    \
+                         {result}\n    \
                      }}\n\n",
                     plan.params
                 );
@@ -282,6 +283,12 @@ impl Emitter<'_> {
                 };
                 let (params, setup) = (&plan.params, &plan.setup);
                 let args: String = plan.args.iter().map(|a| format!(", {a}")).collect();
+                let ret = plan.result_type("Self".into());
+                let result = plan.success(
+                    "Self {\n            raw: storage.into_raw(),\n            lib,\n        }"
+                        .into(),
+                );
+                let callback_doc = plan.callback_doc();
                 let (qual, safety_doc) = if safe {
                     ("", "")
                 } else {
@@ -293,18 +300,15 @@ impl Emitter<'_> {
                 let _ = writeln!(
                     ctor_fns,
                     "    /// Allocates and constructs an object with [`{0}`]({lib}::{0}).\n\
-                     {safety_doc}    \
+                     {safety_doc}{callback_doc}    \
                      #[allow(clippy::too_many_arguments)]\n    \
-                     pub {qual}fn {1}(lib: &'lib {lib}{params}) -> Self {{\n\
+                     pub {qual}fn {1}(lib: &'lib {lib}{params}) -> {ret} {{\n\
                      {setup}        \
                          let storage = ::dlsym::__private::ObjectStorage::<{ty}>::new();\n        \
                          // SAFETY: `storage` is uninitialized memory for one object; if the\n        \
                          // constructor unwinds, dropping `storage` frees it.\n        \
                          unsafe {{ lib.{0}(storage.as_ptr(){args}) }};\n        \
-                         Self {{\n            \
-                             raw: storage.into_raw(),\n            \
-                             lib,\n        \
-                         }}\n    \
+                         {result}\n    \
                      }}\n",
                     ident(&f.name),
                     ident(method),
@@ -390,6 +394,7 @@ impl Emitter<'_> {
                 let safe = w.safe
                     || opts.safe.iter().any(|p| glob(p, &f.name))
                     || skip == 1 && opts.safe_handle.iter().any(|p| glob(p, &f.name));
+                let safe = safe && !plan.callbacks;
                 Some((plan, safe))
             }
             Err(why) => {
@@ -504,8 +509,10 @@ impl Emitter<'_> {
                 ident(&opts.struct_name)
             );
             let raw_safe = opts.safe.iter().any(|p| glob(p, &f.name));
-            if raw_safe || w.safe || opts.safe_handle.iter().any(|p| glob(p, &f.name)) {
-                let body = Self::wrapper_body(&plan, &call, optional, !raw_safe);
+            let body = Self::wrapper_body(&plan, &call, optional, !raw_safe);
+            if !plan.callbacks
+                && (raw_safe || w.safe || opts.safe_handle.iter().any(|p| glob(p, &f.name)))
+            {
                 let _ = writeln!(
                     methods,
                     "    #[allow(clippy::too_many_arguments)]\n    \
@@ -513,12 +520,12 @@ impl Emitter<'_> {
                     ident(name)
                 );
             } else {
-                let body = Self::wrapper_body(&plan, &call, optional, true);
+                let callback_doc = plan.callback_doc();
                 let _ = writeln!(
                     methods,
                     "    ///\n    /// # Safety\n    ///\n    \
-                         /// Same as calling `{0}` with the handle, which must not release it.\n    \
-                         #[allow(clippy::too_many_arguments)]\n    \
+                         /// Same as calling `{0}` with the handle, which must not release it.\n\
+                         {callback_doc}    #[allow(clippy::too_many_arguments)]\n    \
                          pub unsafe fn {1}({receiver}{params}){ret} {{\n{body}    }}\n",
                     f.name,
                     ident(name)
