@@ -89,6 +89,12 @@ pub struct Parsed {
     pub warnings: Vec<String>,
     /// The libclang version used.
     pub clang_version: String,
+    /// Rust triple as supplied by the caller, before Clang normalization.
+    pub requested_target: Option<String>,
+    /// Width in bits observed for C long, if used by the declarations.
+    pub long_width: Option<u64>,
+    /// Whether plain C char is signed, if used by the declarations.
+    pub char_signed: Option<bool>,
     /// Target for the generated bindings. Usually the normalized Clang
     /// triple. For fullrust this retains the Rust OS spelling.
     pub target: Option<String>,
@@ -266,6 +272,9 @@ pub fn parse(opts: &Options) -> Result<Parsed, Error> {
         headers,
         warnings: ctx.warnings,
         clang_version,
+        requested_target: opts.target.clone(),
+        long_width: ctx.long_width,
+        char_signed: ctx.char_signed,
         target,
         pointer_width,
         explicit_target,
@@ -380,6 +389,8 @@ struct Ctx<'tu, 'o> {
     x86_64: bool,
     apple: bool,
     itanium: bool,
+    long_width: Option<u64>,
+    char_signed: Option<bool>,
     selected: HashSet<String>,
     /// File stems of the input headers (`pcap` for `pcap.h`).
     input_stems: Vec<String>,
@@ -428,6 +439,8 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
             cpp,
             x86_64: target.map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64-")),
             apple: target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")),
+            long_width: None,
+            char_signed: None,
             itanium: pointer_width == Some(64)
                 && target.is_some_and(|t| {
                     matches!(t.split('-').next(), Some("x86_64" | "aarch64" | "arm64"))
@@ -1063,7 +1076,20 @@ impl<'tu, 'o> Ctx<'tu, 'o> {
                     Type::Unsupported(t.spelling())
                 }
             }
-            kind => builtin(kind, t),
+            kind => {
+                // Rust's C type aliases are portable across data models, so
+                // generated source alone cannot reveal these ABI differences.
+                match kind {
+                    clang::TYPE_LONG | clang::TYPE_ULONG if self.long_width.is_none() => {
+                        self.long_width = t.size().map(|n| n * 8);
+                    }
+                    clang::TYPE_CHAR_S | clang::TYPE_CHAR_U => {
+                        self.char_signed = Some(kind == clang::TYPE_CHAR_S);
+                    }
+                    _ => {}
+                }
+                builtin(kind, t)
+            }
         }
     }
 

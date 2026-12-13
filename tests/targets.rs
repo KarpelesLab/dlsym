@@ -38,6 +38,7 @@ fn merge_across_four_targets() {
         struct Common { int a, b; };
         struct Fields { long a; int b; };
         int abs(int x);
+        long native_long(long x);
         #ifdef _WIN32
         int platform(int x);
         int win_only(void);
@@ -56,6 +57,7 @@ fn merge_across_four_targets() {
         .header(&common)
         .struct_name("Api")
         .clang_arg("-nostdinc")
+        .optional("native_long")
         .optional("platform")
         .optional("foreign")
         .optional("win_only")
@@ -96,6 +98,10 @@ fn merge_across_four_targets() {
         assert!(report.contains(needle), "{needle} in {report}");
     }
     assert!(!report.contains("function abs"));
+    assert!(report.contains("function native_long"));
+    assert!(report.contains("c_long (32 bits)"));
+    assert!(report.contains("c_long (64 bits)"));
+    assert!(report.contains(APPLE));
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     run_generated(src);
 }

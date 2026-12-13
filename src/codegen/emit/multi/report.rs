@@ -8,13 +8,30 @@ use crate::codegen::ir::{Item, Type};
 pub(super) fn differences(names: &[String], units: &[Unit]) -> Vec<String> {
     let mut rows = BTreeMap::<String, Vec<Option<String>>>::new();
     for (i, (parsed, _)) in units.iter().enumerate() {
-        let width = parsed.pointer_width.unwrap_or_default();
         let mut row = |key: String, detail: String| {
             rows.entry(key).or_insert_with(|| vec![None; units.len()])[i] = Some(detail);
         };
-        row("pointer width".into(), format!("{width} bits"));
+        if let Some(width) = parsed.pointer_width {
+            row("pointer width".into(), format!("{width} bits"));
+        }
+        let ty = |t: &Type| {
+            let mut text = super::super::rust_type(t);
+            match t {
+                Type::Long | Type::ULong => {
+                    if let Some(bits) = parsed.long_width {
+                        let _ = write!(text, " ({bits} bits)");
+                    }
+                }
+                Type::Char => match parsed.char_signed {
+                    Some(true) => text.push_str(" (signed)"),
+                    Some(false) => text.push_str(" (unsigned)"),
+                    None => {}
+                },
+                _ => {}
+            }
+            text
+        };
         for item in &parsed.header.items {
-            let ty = |t: &Type| super::super::rust_type(t);
             match item {
                 Item::Record(r) => {
                     let mut desc = format!("{:?}", r.kind);

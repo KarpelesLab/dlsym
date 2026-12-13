@@ -6,7 +6,7 @@ use super::Emitter;
 
 impl Emitter<'_> {
     pub(super) fn target_guard(&mut self, triple: &str, pointer_width: Option<u32>) {
-        let cfg = target_cfg(triple, pointer_width);
+        let cfg = target_properties(triple, pointer_width);
         if cfg.is_empty() {
             self.warn(format!("cannot check target `{triple}` at compile time"));
             return;
@@ -16,15 +16,25 @@ impl Emitter<'_> {
         let _ = writeln!(
             self.out,
             "\n#[cfg(not(all({})))]\n::core::compile_error!({message:?});",
-            cfg.join(", ")
+            predicate(&cfg)
         );
     }
+}
+
+pub(super) type Properties = Vec<(&'static str, String)>;
+
+pub(super) fn predicate(properties: &Properties) -> String {
+    properties
+        .iter()
+        .map(|(key, value)| format!("target_{key} = {value:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // Clang canonicalizes Rust triples, including OS versions (e.g.
 // arm64-apple-macosx14.0.0) and MSVC toolchain versions. Only emit values
 // recognized by Rust's check-cfg, leaving unusual triples to layout checks.
-pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String> {
+pub(super) fn target_properties(triple: &str, pointer_width: Option<u32>) -> Properties {
     let mut cfg = Vec::new();
     let arch = triple.split('-').next().unwrap_or_default();
     let machine = match arch {
@@ -52,9 +62,9 @@ pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String
         // 64-bit data model. Guard the ABI that Clang actually parsed.
         let ilp32 = triple.ends_with("x32") || triple.ends_with("ilp32");
         let width = pointer_width.unwrap_or(if ilp32 { 32 } else { width });
-        cfg.push(format!("target_arch = {arch:?}"));
-        cfg.push(format!("target_pointer_width = \"{width}\""));
-        cfg.push(format!("target_endian = {endian:?}"));
+        cfg.push(("arch", arch.to_owned()));
+        cfg.push(("pointer_width", width.to_string()));
+        cfg.push(("endian", endian.to_owned()));
     }
     let has = |prefix: &str| triple.split('-').skip(1).any(|p| p.starts_with(prefix));
     let os = if triple == crate::codegen::parse::FULLRUST {
@@ -83,13 +93,13 @@ pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String
         .find(|o| has(o))
     };
     if let Some(os) = os {
-        cfg.push(format!("target_os = {os:?}"));
+        cfg.push(("os", os.to_owned()));
         if matches!(os, "linux" | "windows")
             && let Some(env) = ["msvc", "musl", "gnu", "uclibc"]
                 .into_iter()
                 .find(|e| has(e))
         {
-            cfg.push(format!("target_env = {env:?}"));
+            cfg.push(("env", env.to_owned()));
         }
         if matches!(os, "ios" | "watchos" | "tvos" | "visionos") {
             let abi = if has("sim") {
@@ -99,11 +109,11 @@ pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String
             } else {
                 ""
             };
-            cfg.push(format!("target_abi = {abi:?}"));
+            cfg.push(("abi", abi.to_owned()));
         } else if matches!(machine, Some(("arm", ..)))
             && let Some(abi) = ["eabihf", "eabi"].into_iter().find(|a| triple.ends_with(a))
         {
-            cfg.push(format!("target_abi = {abi:?}"));
+            cfg.push(("abi", abi.to_owned()));
         }
     }
     cfg
@@ -112,6 +122,18 @@ pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target_cfg(triple: &str, width: Option<u32>) -> Vec<String> {
+        let properties = target_properties(triple, width);
+        if properties.is_empty() {
+            Vec::new()
+        } else {
+            predicate(&properties)
+                .split(", ")
+                .map(str::to_owned)
+                .collect()
+        }
+    }
 
     #[test]
     fn normalized_clang_triples() {

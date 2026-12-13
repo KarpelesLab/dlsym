@@ -8,7 +8,10 @@ use std::hash::Hash;
 use std::mem;
 
 use super::super::{Generated, parse};
-use super::{Abi, Emitter, Options, target::target_cfg};
+use super::{
+    Abi, Emitter, Options,
+    target::{self, Properties},
+};
 
 mod report;
 
@@ -46,20 +49,14 @@ struct Selection {
 impl Selection {
     fn new(units: &[Unit]) -> Result<Self, parse::Error> {
         let mut names = Vec::new();
-        let mut sets: Vec<BTreeMap<&str, &str>> = Vec::new();
+        let mut sets: Vec<Properties> = Vec::new();
         let mut conditions = Vec::new();
-        let cfgs = units
-            .iter()
-            .map(|(parsed, _)| {
-                let triple = parsed.target.as_deref().ok_or_else(|| {
-                    parse::Error::Parse("cannot merge a target without a triple".into())
-                })?;
-                Ok((triple, target_cfg(triple, parsed.pointer_width)))
-            })
-            .collect::<Result<Vec<_>, parse::Error>>()?;
-        for (triple, cfg) in &cfgs {
-            let set: BTreeMap<_, _> = cfg.iter().filter_map(|v| v.split_once(" = ")).collect();
-            if !set.contains_key("target_arch") || !set.contains_key("target_os") {
+        for (parsed, _) in units {
+            let triple = parsed.target.as_deref().ok_or_else(|| {
+                parse::Error::Parse("cannot merge a target without a triple".into())
+            })?;
+            let set = target::target_properties(triple, parsed.pointer_width);
+            if !set.iter().any(|(k, _)| *k == "arch") || !set.iter().any(|(k, _)| *k == "os") {
                 return Err(parse::Error::Parse(format!(
                     "cannot identify architecture and OS for target `{triple}`"
                 )));
@@ -67,19 +64,25 @@ impl Selection {
             // A narrower selector can also match a broader one, e.g. linux
             // and linux-gnu. Reject them before any probes or file writes.
             for (i, other) in sets.iter().enumerate() {
-                if !set
+                let disjoint = set
                     .iter()
-                    .any(|(k, v)| other.get(k).is_some_and(|w| w != v))
-                {
+                    .any(|(k, v)| other.iter().any(|(l, w)| k == l && v != w));
+                if !disjoint {
                     return Err(parse::Error::Parse(format!(
                         "overlapping target conditions for `{}` and `{triple}`",
                         names[i]
                     )));
                 }
             }
+            names.push(
+                parsed
+                    .requested_target
+                    .as_deref()
+                    .unwrap_or(triple)
+                    .to_owned(),
+            );
+            conditions.push(format!("all({})", target::predicate(&set)));
             sets.push(set);
-            names.push((*triple).to_owned());
-            conditions.push(format!("all({})", cfg.join(", ")));
         }
         Ok(Self { names, conditions })
     }
