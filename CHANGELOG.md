@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/KarpelesLab/dlsym/compare/v0.1.1...v0.1.2) - 2026-12-13
+
+### Added
+
+- *(codegen)* report transitive header paths for build scripts
+
+### Fixed
+
+- exclude cfg-disabled declarations from symbol index searches
+- support unaligned bitfields up to 128 bits
+- *(codegen)* make the default builder generate an includable Bindings module
+
+### Other
+
+- *(codegen)* keep nested fixture builds offline and reuse dependency versions
+- *(codegen)* isolate C and C++ owner emission
+
 ## [0.1.1](https://github.com/KarpelesLab/dlsym/compare/v0.1.0...v0.1.1) - 2026-11-28
 
 ### Added
