@@ -18,11 +18,38 @@ impl Emitter<'_> {
             .collect();
         taken.insert(opts.struct_name.clone());
         for o in &opts.owned {
-            let valid = header.items.iter().any(|i| {
-                matches!(i, Item::Function(f) if f.name == o.free
-                    && matches!(f.params.as_slice(), [p] if self.handle_param(&p.ty, &o.type_name).is_some()))
-            });
-            if !valid || self.owned_wrappers.contains_key(&o.type_name) {
+            let ty = &o.type_name;
+            if opts
+                .owned
+                .iter()
+                .filter(|other| other.type_name == *ty)
+                .count()
+                > 1
+            {
+                self.warn(format!("skipped owned `{ty}`: multiple owner declarations"));
+                continue;
+            }
+            let Some(free) = header.items.iter().find_map(|i| match i {
+                Item::Function(f) if f.name == o.free => Some(f),
+                _ => None,
+            }) else {
+                self.warn(format!("skipped owned `{ty}`: no function `{}`", o.free));
+                continue;
+            };
+            if opts.optional.iter().any(|p| glob(p, &o.free)) {
+                self.warn(format!(
+                    "skipped owned `{ty}`: release function `{}` is optional",
+                    o.free
+                ));
+                continue;
+            }
+            if free.variadic
+                || !matches!(free.params.as_slice(), [p] if self.handle_param(&p.ty, ty).is_some())
+            {
+                self.warn(format!(
+                    "skipped owned `{ty}`: `{}` must accept a single `{ty}` handle",
+                    o.free
+                ));
                 continue;
             }
             let mut wrapper = camel_case(&o.type_name);
@@ -57,41 +84,30 @@ impl Emitter<'_> {
         let lib = ident(&opts.struct_name);
         let mut ctor_methods = String::new();
         for o in &opts.owned {
-            let Some(free) = functions.get(o.free.as_str()) else {
-                let _ = writeln!(
-                    self.out,
-                    "\n// skipped owned `{}`: no function `{}`",
-                    o.type_name, o.free
-                );
-                continue;
-            };
-            let [param] = free.params.as_slice() else {
-                let _ = writeln!(
-                    self.out,
-                    "\n// skipped owned `{}`: `{}` must take one argument",
-                    o.type_name, o.free
-                );
-                continue;
-            };
-            // The handle is what `free` takes: `T *` or a pointer typedef.
-            if self.handle_param(&param.ty, &o.type_name).is_none() {
-                let _ = writeln!(
-                    self.out,
-                    "\n// skipped owned `{}`: `{}` does not take a `{0}` handle",
-                    o.type_name, o.free
-                );
-                continue;
-            }
-            let raw = rust_type(&param.ty);
             let Some(wrapper) = self.owned_wrappers.get(&o.type_name).cloned() else {
                 continue;
             };
-            let free_call = format!("self.lib.{}(self.raw)", ident(&free.name));
+            // Only owners validated by `owned_names` get a wrapper.
+            let free = functions[o.free.as_str()];
+            let raw = rust_type(&free.params[0].ty);
+            let release = |owner: &str| {
+                let call = format!("{owner}.lib.{}({owner}.raw)", ident(&free.name));
+                if opts.safe.iter().any(|p| glob(p, &free.name)) {
+                    call
+                } else {
+                    format!("unsafe {{ {call} }}")
+                }
+            };
+            let ret = match &free.ret {
+                Type::Void => String::new(),
+                ty => format!(" -> {}", rust_type(ty)),
+            };
             let _ = writeln!(
                 self.out,
                 "\n/// An owned `{ty}` handle, released with `{free}` when dropped.\n\
                  ///\n\
                  /// It borrows the [`{lib}`] it came from, so it cannot outlive the library.\n\
+                 /// Drop ignores the release result. Use [`Self::close`] to inspect it.\n\
                  pub struct {wrapper}<'lib> {{\n    \
                      raw: {raw},\n    \
                      lib: &'lib {lib},\n\
@@ -113,6 +129,14 @@ impl Emitter<'_> {
                      pub fn as_raw(&self) -> {raw} {{\n        \
                          self.raw\n    \
                      }}\n\n    \
+                     /// Calls `{free}` once and returns its result. This consumes the owner\n    \
+                     /// even on failure. For APIs that require a retry on failure, take\n    \
+                     /// responsibility for the handle with [`Self::into_raw`] instead.\n    \
+                     pub fn close(self){ret} {{\n        \
+                         let this = ::core::mem::ManuallyDrop::new(self);\n        \
+                         // SAFETY: the handle is live and Drop will not run.\n        \
+                         {close_call}\n    \
+                     }}\n\n    \
                      /// Gives up ownership: the caller must release the handle.\n    \
                      pub fn into_raw(self) -> {raw} {{\n        \
                          let raw = self.raw;\n        \
@@ -126,8 +150,8 @@ impl Emitter<'_> {
                  }}\n\n\
                  impl ::core::ops::Drop for {wrapper}<'_> {{\n    \
                      fn drop(&mut self) {{\n        \
-                         // SAFETY: `self` owns the handle, so it is released exactly once.\n        \
-                         let _ = unsafe {{ {free_call} }};\n    \
+                         // SAFETY: `self` owns the handle and attempts cleanup once.\n        \
+                         let _ = {drop_call};\n    \
                      }}\n\
                  }}\n\n\
                  impl ::core::fmt::Debug for {wrapper}<'_> {{\n    \
@@ -137,24 +161,27 @@ impl Emitter<'_> {
                  }}",
                 ty = o.type_name,
                 free = o.free,
+                close_call = release("this"),
+                drop_call = release("self"),
             );
             self.handle_methods(header, o, &wrapper, opts);
             for ctor in &o.constructors {
                 let Some(f) = functions.get(ctor.as_str()) else {
-                    let _ = writeln!(
-                        self.out,
-                        "// skipped constructor `{ctor}`: no such function"
-                    );
+                    self.warn(format!("skipped constructor `{ctor}`: no such function"));
                     continue;
                 };
                 let method = format!("{ctor}_owned");
-                if f.variadic || rust_type(&f.ret) != raw || method_names.contains(method.as_str())
-                {
-                    let _ = writeln!(
-                        self.out,
-                        "// skipped constructor `{ctor}`: does not return a `{}`",
+                if method_names.contains(method.as_str()) {
+                    self.warn(format!(
+                        "skipped constructor `{ctor}`: `{method}` already exists"
+                    ));
+                    continue;
+                }
+                if rust_type(&f.ret) != raw {
+                    self.warn(format!(
+                        "skipped constructor `{ctor}`: does not return a `{}`",
                         o.type_name
-                    );
+                    ));
                     continue;
                 }
                 let Some((plan, safe)) = self.ctor_plan(f, 0, opts, "self") else {
@@ -314,10 +341,11 @@ impl Emitter<'_> {
                  }}\n\n\
                  impl ::core::ops::Drop for {wrapper}<'_> {{\n    \
                      fn drop(&mut self) {{\n        \
-                         // SAFETY: the object is live and destroyed exactly once.\n        \
-                         unsafe {{ self.lib.{dtor}(self.raw) }};\n        \
                          // SAFETY: the storage came from `ObjectStorage::into_raw`.\n        \
-                         unsafe {{ ::dlsym::__private::ObjectStorage::free(self.raw) }};\n    \
+                         // Keep it guarded in case the destructor unwinds.\n        \
+                         let _storage = unsafe {{ ::dlsym::__private::ObjectStorage::from_raw(self.raw) }};\n        \
+                         // SAFETY: the object is live and destroyed exactly once.\n        \
+                         unsafe {{ self.lib.{dtor}(self.raw) }};\n    \
                      }}\n\
                  }}\n\n\
                  impl ::core::fmt::Debug for {wrapper}<'_> {{\n    \
@@ -345,6 +373,10 @@ impl Emitter<'_> {
         opts: &Options,
         lib: &str,
     ) -> Option<(Plan, bool)> {
+        if f.variadic {
+            self.warn(format!("skipped constructor `{}`: variadic", f.name));
+            return None;
+        }
         let w = Wrap::find(&opts.wraps, &f.name).unwrap_or_default();
         if w.ret.is_some() || !w.outs.is_empty() {
             self.warn(format!(
@@ -425,6 +457,9 @@ impl Emitter<'_> {
             })
             .collect();
         let mut used: HashSet<&str> = RESERVED.iter().copied().collect();
+        if self.owned_wrappers.contains_key(&o.type_name) {
+            used.insert("close");
+        }
         let mut methods = String::new();
         for (i, (f, is_const)) in candidates.iter().enumerate() {
             // Short names that clash with another function's name (full or

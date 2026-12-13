@@ -230,5 +230,13 @@ fn main() {
     assert_eq!(d.demo_handle_open_rs(-1).map(|_| ()), Err(-1));
     assert_eq!(freed(), before + 2, "freed on failure too");
 
+    // Explicit close forwards the cleanup status and suppresses Drop.
+    // SAFETY: demo_handle_new accepts all integer arguments.
+    let h = unsafe { d.demo_handle_new_owned(-3) }.expect("handle");
+    assert_eq!(h.close(), -1);
+    assert_eq!(freed(), before + 3);
+    assert_eq!(d.demo_handle_open_rs(10).unwrap().close(), 0);
+    assert_eq!(freed(), before + 4);
+
     println!("demo ok");
 }

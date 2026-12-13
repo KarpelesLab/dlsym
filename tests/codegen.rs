@@ -246,6 +246,30 @@ fn invalid_annotations_do_not_create_safe_fallbacks() {
 }
 
 #[test]
+fn optional_release_suppresses_owners_and_owned_outputs() {
+    let generated = match Builder::new()
+        .header(fixtures().join("demo.h"))
+        .owned("demo_handle", "demo_handle_free", ["demo_handle_new"])
+        .optional("demo_*_free")
+        .wrap("demo_handle_open:out=out,ret=nonzero,safe")
+        .wrap("demo_handle_label:slice=h/len")
+        .generate()
+    {
+        Ok(g) => g,
+        Err(parse::Error::LibClang(e)) => return skip(&e),
+        Err(e) => panic!("{e}"),
+    };
+    let warnings = generated.warnings.join("\n");
+    assert!(warnings.contains("release function `demo_handle_free` is optional"));
+    assert!(warnings.contains("no owner available for `demo_handle`"));
+    assert!(warnings.contains("slice `h` requires a complete element type"));
+    assert!(!generated.code.contains("pub struct DemoHandle<'lib>"));
+    assert!(!generated.code.contains("fn demo_handle_new_owned("));
+    assert!(!generated.code.contains("fn demo_handle_open_rs("));
+    assert!(generated.code.contains("fn demo_handle_new("));
+}
+
+#[test]
 fn cpp_library() {
     if cfg!(target_pointer_width = "32") {
         eprintln!("skipping end-to-end test on a 32-bit target");
@@ -293,6 +317,7 @@ fn cpp_library() {
         // Non-trivial classes keep their size, not their fields.
         "#[derive(Debug)]\npub struct geo_Name {\n    _opaque: [u8; 8],",
         "pub struct GeoCounter<'lib> {",
+        "ObjectStorage::from_raw(self.raw)",
         "pub fn get(&self) -> ::core::ffi::c_int {",
         "pub unsafe fn add_int(&mut self, n: ::core::ffi::c_int)",
         "pub fn geo_Registry_value(this: *const geo_Registry)",
