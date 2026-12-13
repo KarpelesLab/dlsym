@@ -237,6 +237,11 @@ fn clang_triple(rust: &str) -> String {
         None => return rust.to_owned(),
     };
     parts[0] = arch;
+    match parts.as_slice() {
+        [_, "apple", _, "sim"] => parts[3] = "simulator",
+        [_, "pc", "windows", "gnullvm"] => parts[3] = "gnu",
+        _ => {}
+    }
     parts.join("-")
 }
 
@@ -2161,6 +2166,14 @@ mod tests {
             "riscv64-unknown-linux-gnu"
         );
         assert_eq!(clang_triple("aarch64-apple-darwin"), "aarch64-apple-darwin");
+        assert_eq!(
+            clang_triple("aarch64-apple-ios-sim"),
+            "aarch64-apple-ios-simulator"
+        );
+        assert_eq!(
+            clang_triple("aarch64-pc-windows-gnullvm"),
+            "aarch64-pc-windows-gnu"
+        );
     }
 
     #[test]
