@@ -259,6 +259,16 @@ impl<T> ObjectStorage<T> {
         ptr
     }
 
+    /// Retakes ownership so that storage is freed even if destruction unwinds.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be the outstanding allocation from [`Self::into_raw`].
+    /// The caller must destroy any live object before this guard is dropped.
+    pub unsafe fn from_raw(ptr: *mut T) -> Self {
+        Self { ptr }
+    }
+
     /// Releases storage returned by [`into_raw`](Self::into_raw) (whose
     /// object must already be destroyed).
     ///
