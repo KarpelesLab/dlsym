@@ -24,7 +24,7 @@ impl Emitter<'_> {
 // Clang canonicalizes Rust triples, including OS versions (e.g.
 // arm64-apple-macosx14.0.0) and MSVC toolchain versions. Only emit values
 // recognized by Rust's check-cfg, leaving unusual triples to layout checks.
-fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String> {
+pub(super) fn target_cfg(triple: &str, pointer_width: Option<u32>) -> Vec<String> {
     let mut cfg = Vec::new();
     let arch = triple.split('-').next().unwrap_or_default();
     let machine = match arch {

@@ -55,6 +55,9 @@ mod clang;
 pub mod emit;
 pub mod ir;
 pub mod parse;
+mod targets;
+
+pub use targets::Target;
 
 /// Configures and runs the generator in one go.
 ///
@@ -66,6 +69,7 @@ pub struct Builder {
     parse: parse::Options,
     emit: emit::Options,
     probe: Option<bool>,
+    targets: Vec<Target>,
 }
 
 impl Default for Builder {
@@ -77,6 +81,7 @@ impl Default for Builder {
                 ..Default::default()
             },
             probe: None,
+            targets: Vec::new(),
         }
     }
 }
@@ -85,6 +90,10 @@ impl Default for Builder {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Generated {
+    /// Name of the bindings struct after resolving type name collisions.
+    pub struct_name: String,
+    /// Per-declaration differences between targets. Empty for a single target.
+    pub differences: Vec<String>,
     /// The Rust source.
     pub code: String,
     /// Input and transitive include paths for build script change tracking.
@@ -105,6 +114,18 @@ impl Builder {
     /// `Bindings` unless [`struct_name`](Builder::struct_name) is called.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start from existing low-level parse and emit options. An explicit
+    /// parse target, if present, is the first target in the list.
+    pub fn from_options(mut parse: parse::Options, emit: emit::Options) -> Self {
+        let targets = parse.target.take().map(Target::new).into_iter().collect();
+        Self {
+            parse,
+            emit,
+            targets,
+            probe: None,
+        }
     }
 
     /// Whether to [`probe`] the library named by
@@ -152,15 +173,18 @@ impl Builder {
         self
     }
 
-    /// Generates for this Rust target triple instead of the host.
+    /// Add a Rust target triple or a [`Target`] with its own headers,
+    /// library names and sysroot. Repeated calls generate a single module
+    /// with `#[cfg]` on platform-specific declarations. Target conditions
+    /// must be mutually exclusive.
     /// The generated code checks recognized target properties at compile
     /// time. This also disables host probing unless explicitly enabled
     /// with [`probe(true)`](Self::probe).
     ///
     /// For `x86_64-unknown-linux-fullrust`, Clang parses the x86-64 Linux
     /// ABI. Supply headers and a sysroot matching the foreign runtime.
-    pub fn target(mut self, triple: impl Into<String>) -> Self {
-        self.parse.target = Some(triple.into());
+    pub fn target(mut self, target: impl Into<Target>) -> Self {
+        self.targets.push(target.into());
         self
     }
 
@@ -255,7 +279,7 @@ impl Builder {
 
     /// Parses the headers and generates the bindings.
     pub fn generate(&self) -> Result<Generated, parse::Error> {
-        Ok(parse::parse(&self.parse)?.generate(self.emit.clone(), self.probe))
+        targets::generate(self)
     }
 }
 
@@ -264,6 +288,19 @@ impl parse::Parsed {
     /// default [probing policy](Builder::probe), or `Some(true)` or
     /// `Some(false)` to override it.
     pub fn generate(mut self, mut emit: emit::Options, probe_library: Option<bool>) -> Generated {
+        self.prepare(&mut emit, probe_library);
+        let (code, warnings) = emit::emit_with_warnings(&self.header, &emit);
+        self.warnings.extend(warnings);
+        Generated {
+            struct_name: emit.struct_name,
+            differences: Vec::new(),
+            code,
+            headers: self.headers,
+            warnings: self.warnings,
+        }
+    }
+
+    fn prepare(&mut self, emit: &mut emit::Options, probe_library: Option<bool>) {
         if probe_library.unwrap_or(!self.explicit_target && emit.target.is_none()) {
             let (_, missing, warnings) = probe(&self.header, &emit.library_names);
             self.warnings.extend(warnings);
@@ -279,15 +316,8 @@ impl parse::Parsed {
             self.target.as_deref().unwrap_or("host")
         ));
         if self.explicit_target {
-            emit.target = self.target;
+            emit.target.clone_from(&self.target);
             emit.target_pointer_width = self.pointer_width;
-        }
-        let (code, warnings) = emit::emit_with_warnings(&self.header, &emit);
-        self.warnings.extend(warnings);
-        Generated {
-            code,
-            headers: self.headers,
-            warnings: self.warnings,
         }
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+pub(super) mod multi;
 mod owned;
 mod target;
 mod wrap;
@@ -1196,7 +1197,7 @@ fn sanitize_doc(doc: &str) -> String {
 }
 
 /// Matches `name` against a glob with `*` and `?`.
-fn glob(pattern: &str, name: &str) -> bool {
+pub(super) fn glob(pattern: &str, name: &str) -> bool {
     let (p, n) = (pattern.as_bytes(), name.as_bytes());
     let (mut pi, mut ni) = (0, 0);
     let (mut star, mut mark) = (None, 0);
