@@ -1424,7 +1424,7 @@ fn check_value_types(header: &mut Header, warnings: &mut Vec<String>) {
             Item::Var(v) => (&v.name, check(&v.ty)),
             Item::MacroFn(m) => (
                 &m.name,
-                m.args.iter().find_map(|a| match a {
+                m.args.iter().find_map(|a| match a.uncast() {
                     MacroArg::SizeOf(n) if opaque.contains(n) || skipped.contains(n) => {
                         Some(n.as_str())
                     }
@@ -1821,7 +1821,7 @@ fn evaluate_macros(
         }
         let ty = integer_type(c.cursor_type());
         let value = match c.evaluate() {
-            Some(clang::Evaluated::Int(v)) if is_integer(&ty) => ConstValue::Int(v, ty),
+            Some(clang::Evaluated::Int(v)) if ty.is_integer() => ConstValue::Int(v, ty),
             Some(clang::Evaluated::Float(v)) if matches!(ty, Type::Float | Type::Double) => {
                 ConstValue::Float(v, ty)
             }
@@ -1872,8 +1872,8 @@ fn parse_macro_fn(
     let mut args = Vec::new();
     for arg in split_commas(&rest[1..rest.len() - 1]) {
         let arg = macro_arg(arg, &params, consts, types)?;
-        if let MacroArg::Param(i) = arg
-            && std::mem::replace(&mut used[i], true)
+        if let MacroArg::Param(i) = arg.uncast()
+            && std::mem::replace(&mut used[*i], true)
         {
             return None;
         }
@@ -1917,7 +1917,7 @@ fn macro_arg(
             };
             types.contains(ty).then(|| MacroArg::SizeOf(ty.to_owned()))
         }
-        // A cast: the argument is converted to the parameter type anyway.
+        // Preserve intermediate conversions, including integer truncation.
         ["(", ..] => {
             let close = matching(t, 0)?;
             let ty = &t[1..close];
@@ -1927,7 +1927,33 @@ fn macro_arg(
             if !looks_like_type || close + 1 >= t.len() {
                 return None;
             }
-            macro_arg(&t[close + 1..], params, consts, types)
+            let value = macro_arg(&t[close + 1..], params, consts, types)?;
+            let cast = match ty {
+                ["char"] => Type::Char,
+                ["signed", "char"] => Type::SChar,
+                ["unsigned", "char"] => Type::UChar,
+                ["short"] | ["short", "int"] | ["signed", "short"] | ["signed", "short", "int"] => {
+                    Type::Short
+                }
+                ["unsigned", "short"] | ["unsigned", "short", "int"] => Type::UShort,
+                ["int"] | ["signed"] | ["signed", "int"] => Type::Int,
+                ["unsigned"] | ["unsigned", "int"] => Type::UInt,
+                ["long"] | ["long", "int"] | ["signed", "long"] | ["signed", "long", "int"] => {
+                    Type::Long
+                }
+                ["unsigned", "long"] | ["unsigned", "long", "int"] => Type::ULong,
+                ["long", "long"]
+                | ["long", "long", "int"]
+                | ["signed", "long", "long"]
+                | ["signed", "long", "long", "int"] => Type::LongLong,
+                ["unsigned", "long", "long"] | ["unsigned", "long", "long", "int"] => {
+                    Type::ULongLong
+                }
+                [name] if types.contains(*name) => Type::Named((*name).into()),
+                [name] => well_known(name).unwrap_or_else(|| Type::Unsupported((*name).into())),
+                _ => Type::Unsupported(ty.join(" ")),
+            };
+            Some(MacroArg::Cast(Box::new(value), cast))
         }
         _ => None,
     }
@@ -1999,27 +2025,6 @@ fn parse_c_int(lit: &str) -> Option<i128> {
         (lit, 10)
     };
     i128::from_str_radix(&digits.replace('\'', ""), radix).ok()
-}
-
-fn is_integer(t: &Type) -> bool {
-    matches!(
-        t,
-        Type::Bool
-            | Type::Char
-            | Type::SChar
-            | Type::UChar
-            | Type::Short
-            | Type::UShort
-            | Type::Int
-            | Type::UInt
-            | Type::Long
-            | Type::ULong
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Fixed(..)
-            | Type::USize
-            | Type::ISize
-    )
 }
 
 /// Decodes a C string literal token (with quotes) into bytes.
@@ -2101,13 +2106,14 @@ mod tests {
                 MacroArg::Param(0),
                 MacroArg::Param(1),
                 MacroArg::Const("ZLIB_VERSION".into()),
-                MacroArg::SizeOf("z_stream".into()),
+                MacroArg::Cast(Box::new(MacroArg::SizeOf("z_stream".into())), Type::Int),
             ]
         );
         // Anything else is rejected.
         for body in [
             "f ( x ) other_fn ( x )",
             "f ( x ) deflateInit_ ( x , x )",
+            "f ( x ) deflateInit_ ( ( int ) x , x )",
             "f ( x , y ) deflateInit_ ( x )",
             "f ( x ) deflateInit_ ( x + 1 )",
             "f ( x ) ( ( x ) -> have ? 1 : 0 )",

@@ -77,6 +77,19 @@ pub enum MacroArg {
     Const(String),
     /// `sizeof` a type, by its Rust name.
     SizeOf(String),
+    /// An explicit C cast applied before conversion to the parameter type.
+    Cast(Box<MacroArg>, Type),
+}
+
+impl MacroArg {
+    /// The argument beneath any nested casts.
+    pub(super) fn uncast(&self) -> &Self {
+        let mut value = self;
+        while let Self::Cast(inner, _) = value {
+            value = inner;
+        }
+        value
+    }
 }
 
 /// A calling convention.
@@ -417,6 +430,27 @@ impl Var {
 }
 
 impl Type {
+    pub(super) fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Type::Bool
+                | Type::Char
+                | Type::SChar
+                | Type::UChar
+                | Type::Short
+                | Type::UShort
+                | Type::Int
+                | Type::UInt
+                | Type::Long
+                | Type::ULong
+                | Type::LongLong
+                | Type::ULongLong
+                | Type::Fixed(..)
+                | Type::USize
+                | Type::ISize
+        )
+    }
+
     /// Convenience constructor for `T *`.
     pub fn ptr(pointee: Type) -> Self {
         Type::Pointer {

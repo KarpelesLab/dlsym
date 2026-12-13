@@ -708,28 +708,51 @@ impl<'h> Emitter<'h> {
         }
         let mut param_types = vec![None; m.params.len()];
         let mut args = Vec::new();
-        for (arg, p) in m.args.iter().zip(&f.params) {
-            let ty = rust_type(&p.ty);
+        // Rust's `as` cannot convert integers into bool. Reject casts we
+        // cannot reproduce instead of forwarding the unconverted argument.
+        let integer = |t| {
+            let t = self.resolve(t);
+            t.is_integer() && !matches!(t, Type::Bool)
+        };
+        for (mut arg, p) in m.args.iter().zip(&f.params) {
             let is_ptr = matches!(p.ty, Type::Pointer { .. });
-            args.push(match arg {
+            let mut casts = Vec::new();
+            while let MacroArg::Cast(inner, cast) = arg {
+                if !integer(&p.ty) || !integer(cast) {
+                    return None;
+                }
+                casts.push(cast);
+                arg = inner;
+            }
+            let mut expr = match arg {
                 MacroArg::Param(i) => {
-                    param_types[*i] = Some(ty);
+                    param_types[*i] = Some(rust_type(&p.ty));
                     ident(&m.params[*i])
                 }
-                MacroArg::Int(v) => format!("{v} as {ty}"),
+                MacroArg::Int(v) => format!("{v}i128"),
                 MacroArg::Str(bytes) if is_ptr => format!("{}.as_ptr()", c_string_literal(bytes)),
                 MacroArg::Const(name) => match consts.get(name.as_str())? {
                     ConstValue::Str(_) if is_ptr => format!("{}.as_ptr()", ident(name)),
-                    ConstValue::Int(..) | ConstValue::Float(..) if !is_ptr => {
-                        format!("{} as {ty}", ident(name))
-                    }
+                    ConstValue::Int(..) | ConstValue::Float(..) if !is_ptr => ident(name),
                     _ => return None,
                 },
                 MacroArg::SizeOf(t) if !is_ptr && self.can_allocate(&Type::Named(t.clone())) => {
-                    format!("::core::mem::size_of::<{}>() as {ty}", ident(t))
+                    format!("::core::mem::size_of::<{}>()", ident(t))
                 }
                 _ => return None,
-            });
+            };
+            // C applies explicit casts from the inside out, then converts
+            // the result to the function's parameter type.
+            let mut current = matches!(arg, MacroArg::Param(_)).then_some(&p.ty);
+            if !is_ptr || matches!(arg, MacroArg::Int(_)) {
+                for cast in casts.into_iter().rev().chain([&p.ty]) {
+                    if Some(cast) != current {
+                        let _ = write!(expr, " as {}", rust_type(cast));
+                        current = Some(cast);
+                    }
+                }
+            }
+            args.push(expr);
         }
         let params: Vec<String> = m
             .params

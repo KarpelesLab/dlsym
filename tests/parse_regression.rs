@@ -333,3 +333,32 @@ fn macros_use_the_active_definition() {
     }
     assert!(expected.is_empty(), "missing {expected:?}");
 }
+
+#[test]
+fn macro_wrappers_keep_integer_casts_in_evaluation_order() {
+    use dlsym::codegen::emit;
+    let opts = header(
+        "macro_casts.h",
+        r#"
+        typedef unsigned char Byte;
+        int take(int a);
+        #define LOW_BYTE(x) take((unsigned char)(x))
+        #define SIGNED_LOW_BYTE(x) take((signed char)(Byte)(x))
+        #define FIXED_BYTE() take((unsigned char)257)
+        #define UNSUPPORTED(x) take((float)(x))
+    "#,
+    );
+    let Some(parsed) = parse_header(&opts) else {
+        return;
+    };
+    let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit::Options::default());
+    for expected in [
+        "self.take(x as ::core::ffi::c_uchar as ::core::ffi::c_int)",
+        "self.take(x as Byte as ::core::ffi::c_schar as ::core::ffi::c_int)",
+        "self.take(257i128 as ::core::ffi::c_uchar as ::core::ffi::c_int)",
+    ] {
+        assert!(code.contains(expected), "{code}");
+    }
+    assert!(!code.contains("fn UNSUPPORTED("));
+    assert!(warnings.iter().any(|w| w.contains("UNSUPPORTED")));
+}
