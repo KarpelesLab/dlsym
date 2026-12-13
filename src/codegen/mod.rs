@@ -247,8 +247,10 @@ impl Builder {
             "Target: {} (struct layouts are checked at compile time)",
             parsed.target.as_deref().unwrap_or("host")
         ));
+        let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit);
+        parsed.warnings.extend(warnings);
         Ok(Generated {
-            code: emit::emit(&parsed.header, &emit),
+            code,
             warnings: parsed.warnings,
         })
     }

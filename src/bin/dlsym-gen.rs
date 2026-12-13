@@ -264,11 +264,6 @@ fn run(args: &Args) -> Result<(), String> {
         parsed.warnings.extend(warnings);
         optional.extend(missing);
     }
-    if !args.quiet {
-        for w in &parsed.warnings {
-            eprintln!("warning: {w}");
-        }
-    }
     let struct_name = args.struct_name.clone().unwrap_or_else(|| {
         // Avoid clashing with a type of the same name (`class Hunspell`).
         let mut name = struct_name_for(&args.headers[0]);
@@ -312,7 +307,12 @@ fn run(args: &Args) -> Result<(), String> {
             parsed.target.as_deref().unwrap_or("host")
         ),
     ];
-    let code = emit::emit(&parsed.header, &emit_opts);
+    let (code, warnings) = emit::emit_with_warnings(&parsed.header, &emit_opts);
+    if !args.quiet {
+        for w in parsed.warnings.into_iter().chain(warnings) {
+            eprintln!("warning: {w}");
+        }
+    }
 
     if let Some(dir) = &args.crate_dir {
         write_crate(
